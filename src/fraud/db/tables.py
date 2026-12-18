@@ -1,4 +1,4 @@
-"""SQLAlchemy Core table definitions mirroring migration 0001 (the migration is authoritative)."""
+"""SQLAlchemy Core table definitions mirroring the migrations (the migrations are authoritative)."""
 
 from __future__ import annotations
 
@@ -75,6 +75,14 @@ scoring_results = Table(
     Column("shadow_score", Integer),
     Column("latency_ms", Float, nullable=False),
     Column("scored_at", _TS, nullable=False),
+    # migration 0003: the shadow comparison window (`fraud models compare`)
+    Index("ix_scoring_results_scored_at_brin", "scored_at", postgresql_using="brin"),
+    Index(
+        "ix_scoring_results_shadow",
+        "shadow_model_version",
+        "scored_at",
+        postgresql_where=text("shadow_model_version IS NOT NULL"),
+    ),
 )
 
 audit_log = Table(

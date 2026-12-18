@@ -9,6 +9,7 @@ from __future__ import annotations
 import inspect
 import random
 import re
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -17,8 +18,9 @@ from typing import Any
 
 import numpy as np
 import pytest
+from _governance import publish_model_versions
 from sklearn.metrics import average_precision_score
-from sqlalchemy import Engine, insert, text
+from sqlalchemy import Engine, event, insert, text
 from typer.testing import CliRunner
 
 from fraud.cli import app as cli_app
@@ -146,8 +148,8 @@ def test_initial_activation_only_when_no_model_ever_active(lc: LC) -> None:
 
 def test_initial_refused_when_config_history_had_an_active_model(lc: LC) -> None:
     """'Ever active' also covers a config version that named an active model."""
-    lc.config.publish({"active_model_version": lc.v3}, "tester", "legacy setup")
-    lc.config.publish({"active_model_version": None}, "tester", "cleared")
+    publish_model_versions(lc.config, {"active_model_version": lc.v3}, "tester", "legacy setup")
+    publish_model_versions(lc.config, {"active_model_version": None}, "tester", "cleared")
     start_shadow(lc.engine, lc.config, lc.v1, "ops", reason="r", now=T0)
     approve(lc.engine, lc.v1, "risk-owner", reason="r", now=T0)
     with pytest.raises(LifecycleError, match="ever been active"):
@@ -271,7 +273,9 @@ def test_rollback_restores_previous(lc: LC) -> None:
 
 
 def test_rollback_refused_when_active_not_set_by_lifecycle(lc: LC) -> None:
-    lc.config.publish({"active_model_version": lc.v3}, "tester", "set outside the lifecycle")
+    publish_model_versions(
+        lc.config, {"active_model_version": lc.v3}, "tester", "set outside the lifecycle"
+    )
     with pytest.raises(LifecycleError, match="cannot roll back"):
         rollback(lc.engine, lc.config, "ops", reason="r")
 
@@ -279,6 +283,137 @@ def test_rollback_refused_when_active_not_set_by_lifecycle(lc: LC) -> None:
 def test_rollback_refused_with_no_activation(lc: LC) -> None:
     with pytest.raises(LifecycleError, match="no active model"):
         rollback(lc.engine, lc.config, "ops", reason="r")
+
+
+def test_rollback_restores_blocking_mode(lc: LC) -> None:
+    """Rollback must not leave model blocking on for a model it was never enabled for."""
+    _go_live(lc)
+    t2 = _promote(lc, lc.v2, T0 + DAY)
+    assert lc.current().model_can_block is False
+    _promote(lc, lc.v3, t2 + DAY)
+    lc.config.publish({"model_can_block": True}, "bank", "blocking enabled for v3")
+    assert lc.current().model_can_block is True
+    act = lc.audit(("model_activated",))[-1][2]
+    assert act["previous_model_can_block"] is False
+    assert rollback(lc.engine, lc.config, "ops", reason="v3 over-blocks") == lc.v2
+    cfg = lc.current()
+    assert cfg.active_model_version == lc.v2 and cfg.model_can_block is False
+    assert (cfg.flag_threshold, cfg.block_threshold) == TH2
+    rb = lc.audit(("model_rolled_back",))[-1][2]
+    assert rb["model_can_block"] is False and rb["thresholds"] == {"flag": 40, "block": 80}
+
+
+def test_rollback_after_rollback_and_new_activation_restores_first(lc: LC) -> None:
+    """v1 -> v2 -> rollback -> v3 -> rollback: back to v1 with v1's (tuned) thresholds."""
+    _go_live(lc)
+    lc.config.publish({"flag_threshold": 55, "block_threshold": 92}, "bank", "tuned v1")
+    t2 = _promote(lc, lc.v2, T0 + DAY)
+    assert rollback(lc.engine, lc.config, "ops", reason="v2 bad") == lc.v1
+    cfg = lc.current()
+    assert cfg.active_model_version == lc.v1
+    assert (cfg.flag_threshold, cfg.block_threshold) == (55, 92)
+    _promote(lc, lc.v3, t2 + DAY)
+    cfg = lc.current()
+    assert cfg.active_model_version == lc.v3
+    assert (cfg.flag_threshold, cfg.block_threshold) == TH3
+    assert rollback(lc.engine, lc.config, "ops", reason="v3 bad") == lc.v1
+    cfg = lc.current()
+    assert cfg.active_model_version == lc.v1
+    assert (cfg.flag_threshold, cfg.block_threshold) == (55, 92)
+    assert [lc.status(v) for v in (lc.v1, lc.v2, lc.v3)] == ["active", "retired", "retired"]
+    with pytest.raises(LifecycleError, match="no previous active model"):
+        rollback(lc.engine, lc.config, "ops", reason="nothing left")
+
+
+def test_rollback_refuses_a_target_never_approved_and_activated(lc: LC) -> None:
+    """Defence in depth: a model put in service by a direct DB edit is never restored."""
+    publish_model_versions(lc.config, {"active_model_version": lc.v3}, "tester", "bypass")
+    with lc.engine.begin() as c:  # simulates the forbidden direct edit
+        c.execute(
+            text("UPDATE model_registry SET status = 'active' WHERE model_version = :v"),
+            {"v": lc.v3},
+        )
+    start_shadow(lc.engine, lc.config, lc.v1, "ops", reason="r", now=T0)
+    approve(lc.engine, lc.v1, "risk-owner", reason="r", now=T0)
+    t = T0 + timedelta(days=lc.settings.shadow_period_days)
+    activate(lc.engine, lc.config, lc.settings, lc.v1, "ops", t, reason="replace bypass")
+    assert lc.status(lc.v3) == "retired"
+    with pytest.raises(LifecycleError, match="never approved and activated"):
+        rollback(lc.engine, lc.config, "ops", reason="r")
+    assert lc.current().active_model_version == lc.v1
+
+
+def test_start_shadow_refused_when_artifact_cannot_load(lc: LC) -> None:
+    (lc.settings.model_dir / lc.v2 / "model.txt").write_text("tampered", encoding="utf-8")
+    with pytest.raises(LifecycleError, match="cannot be loaded"):
+        start_shadow(lc.engine, lc.config, lc.v2, "ops", reason="r", now=T0)
+    assert lc.status(lc.v2) == "candidate"
+    assert lc.current().shadow_model_version is None
+    assert lc.audit(("config_change", "model_shadow_started")) == []
+
+
+# ---------------------------------------------------------------- concurrency
+
+
+def _race(*calls: Any) -> list[BaseException | None]:
+    """Run the calls in threads released together; return each one's exception or None."""
+    barrier = threading.Barrier(len(calls))
+    out: list[BaseException | None] = [None] * len(calls)
+
+    def run(i: int, call: Any) -> None:
+        barrier.wait()
+        try:
+            call()
+        except BaseException as e:  # noqa: BLE001 - reported to the test
+            out[i] = e
+
+    threads = [threading.Thread(target=run, args=(i, c)) for i, c in enumerate(calls)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    return out
+
+
+def test_concurrent_initial_activations_exactly_one_succeeds(lc: LC) -> None:
+    start_shadow(lc.engine, lc.config, lc.v1, "ops", reason="r", now=T0)
+    approve(lc.engine, lc.v1, "risk-owner", reason="r", now=T0)
+    with lc.engine.begin() as c:  # test setup: a second approved shadow model
+        c.execute(
+            text(
+                "UPDATE model_registry SET status = 'shadow', shadow_since = :t, "
+                "approved_by = 'risk-owner', approved_at = :t WHERE model_version = :v"
+            ),
+            {"t": T0, "v": lc.v2},
+        )
+
+    def go(v: str) -> Any:
+        store = ConfigStore(lc.engine, lc.settings)
+        return lambda: activate(
+            lc.engine, store, lc.settings, v, "ops", T0, reason="go-live", initial=True
+        )
+
+    errors = _race(go(lc.v1), go(lc.v2))
+    assert sum(e is None for e in errors) == 1, errors
+    (err,) = [e for e in errors if e is not None]
+    assert isinstance(err, LifecycleError) and "ever been active" in str(err)
+    (act,) = lc.audit(("model_activated",))
+    assert lc.current().active_model_version == act[1]
+    assert [lc.status(v) for v in (lc.v1, lc.v2)].count("active") == 1
+
+
+def test_concurrent_start_shadow_exactly_one_succeeds(lc: LC) -> None:
+    def go(v: str) -> Any:
+        store = ConfigStore(lc.engine, lc.settings)
+        return lambda: start_shadow(lc.engine, store, v, "ops", reason="r", now=T0)
+
+    errors = _race(go(lc.v2), go(lc.v3))
+    assert sum(e is None for e in errors) == 1, errors
+    (err,) = [e for e in errors if e is not None]
+    assert isinstance(err, LifecycleError) and "already in shadow" in str(err)
+    (started,) = lc.audit(("model_shadow_started",))
+    assert lc.current().shadow_model_version == started[1]
+    assert sorted(lc.status(v) for v in (lc.v2, lc.v3)) == ["candidate", "shadow"]
 
 
 # ---------------------------------------------------------------- illegal transitions
@@ -338,31 +473,52 @@ def test_every_transition_audited(lc: LC) -> None:
     retire(lc.engine, lc.config, lc.v3, "ops", reason="superseded", now=t2)
     rows = lc.audit()
     model_rows = [r for r in rows if r[0].startswith("model_") and r[0] != "model_registered"]
-    assert [(k, e) for k, e, _ in model_rows] == [
-        ("model_shadow_started", lc.v1),
-        ("model_approved", lc.v1),
-        ("model_activated", lc.v1),
-        ("model_shadow_started", lc.v2),
-        ("model_approved", lc.v2),
-        ("model_retired", lc.v1),  # replaced by v2
-        ("model_activated", lc.v2),
-        ("model_retired", lc.v2),  # rolled back
-        ("model_rolled_back", lc.v1),
-        ("model_retired", lc.v3),
+    v1, v2, v3 = lc.v1, lc.v2, lc.v3
+    assert [
+        (k, e, p["by"], p["reason"], p["from_status"], p["to_status"]) for k, e, p in model_rows
+    ] == [
+        ("model_shadow_started", v1, "ops", "provisional model", "candidate", "shadow"),
+        ("model_approved", v1, "risk-owner", "signed off for go-live", "shadow", "shadow"),
+        ("model_activated", v1, "ops", "go-live", "shadow", "active"),
+        ("model_shadow_started", v2, "ops", "monthly retrain", "candidate", "shadow"),
+        ("model_approved", v2, "risk-owner", "shadow results reviewed", "shadow", "shadow"),
+        ("model_retired", v1, "ops", "promote", "active", "retired"),  # replaced by v2
+        ("model_activated", v2, "ops", "promote", "shadow", "active"),
+        ("model_retired", v2, "ops-2", "rollback drill", "active", "retired"),
+        ("model_rolled_back", v1, "ops-2", "rollback drill", "retired", "active"),
+        ("model_retired", v3, "ops", "superseded", "candidate", "retired"),
     ]
-    for kind, _, p in model_rows:
-        assert p["by"] and p["reason"], kind
-        assert p["from_status"] and p["to_status"], kind
     # every config switch made by the lifecycle has its own config_change row with who/why
     changes = [p for k, _, p in rows if k == "config_change"]
-    assert [c["after"]["active_model_version"] for c in changes] == [
-        None, lc.v1, lc.v1, lc.v2, lc.v1,
+    assert [
+        (c["after"]["active_model_version"], c["after"]["shadow_model_version"],
+         c["changed_by"], c["reason"])
+        for c in changes
+    ] == [
+        (None, v1, "ops", "provisional model"),
+        (v1, None, "ops", "go-live"),
+        (v1, v2, "ops", "monthly retrain"),
+        (v2, None, "ops", "promote"),
+        (v1, None, "ops-2", "rollback drill"),
     ]  # fmt: skip
-    assert all(c["changed_by"] and c["reason"] for c in changes)
     # the registry agrees with the last audit row of each model
     last = {e: p["to_status"] for _, e, p in model_rows}
     for v, status in last.items():
         assert lc.status(v) == status
+
+
+def test_activation_flags_one_person_doing_every_step(lc: LC) -> None:
+    """Owner-neutral visibility of review H12: the payload says whether ONE person shadowed,
+    approved and activated (nothing is refused; the four-eyes rule is the bank's decision)."""
+    _go_live(lc)  # ops shadows, risk-owner approves, ops activates
+    first = lc.audit(("model_activated",))[-1][2]
+    assert first["shadowed_by"] == "ops" and first["approved_by"] == "risk-owner"
+    assert first["same_person_shadowed_approved_activated"] is False
+    start_shadow(lc.engine, lc.config, lc.v2, "solo", reason="r", now=T0)
+    approve(lc.engine, lc.v2, "solo", reason="r", now=T0)
+    t = T0 + timedelta(days=lc.settings.shadow_period_days)
+    activate(lc.engine, lc.config, lc.settings, lc.v2, "solo", t, reason="r")
+    assert lc.audit(("model_activated",))[-1][2]["same_person_shadowed_approved_activated"]
 
 
 def test_transition_atomic_when_audit_fails(lc: LC, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -396,6 +552,16 @@ def test_registry_status_written_only_by_audited_helper() -> None:
     assert sites == ["registry.py"]
     body = inspect.getsource(registry._update_model)
     assert "update(model_registry)" in body and "insert_audit(" in body
+
+
+def test_only_the_lifecycle_publishes_model_versions() -> None:
+    """ConfigStore.publish refuses model keys unless governed; only registry.py says so."""
+    sites = [
+        p.name
+        for p in sorted((REPO_ROOT / "src" / "fraud").rglob("*.py"))
+        for _ in re.finditer(r"_governed=True", p.read_text(encoding="utf-8"))
+    ]
+    assert sites and set(sites) == {"registry.py"}
 
 
 # ---------------------------------------------------------------- shadow comparison
@@ -458,7 +624,9 @@ def test_compare_shadow_on_synthetic_results(lc: LC) -> None:
     start_shadow(lc.engine, lc.config, lc.v2, "ops", reason="r", now=T0)  # thresholds 40/80
     for i, (tid, pt, a, s, lab) in enumerate(ROWS):
         at = T0 + timedelta(hours=i + 1)
-        _scored(lc.engine, tid, pt, a, s, lc.v2, at, lc.v1)
+        # the active model changed mid-window: card rows were scored by another active model
+        active = lc.v1 if pt == "transfer" else lc.v3
+        _scored(lc.engine, tid, pt, a, s, lc.v2, at, active)
         if lab is not None:
             _label(lc.engine, tid, lab, at + timedelta(hours=1))
     _label(lc.engine, "c4", "fraud", T0)  # superseded by the later 'legitimate' label
@@ -466,7 +634,19 @@ def test_compare_shadow_on_synthetic_results(lc: LC) -> None:
     _scored(lc.engine, "x2", "card", 99, 99, lc.v2, T0 - timedelta(hours=1), lc.v1)  # before
     _scored(lc.engine, "x3", "card", 99, None, lc.v2, T0 + timedelta(hours=3), lc.v1)  # failed
     now = T0 + timedelta(days=10)
-    r = compare_shadow(lc.engine, lc.v2, 14, now=now)
+    seen: list[tuple[int, str]] = []
+
+    def spy(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        seen.append((id(conn.connection.dbapi_connection), statement))
+
+    event.listen(lc.engine, "before_cursor_execute", spy)
+    try:
+        r = compare_shadow(lc.engine, lc.v2, 14, now=now)
+    finally:
+        event.remove(lc.engine, "before_cursor_execute", spy)
+    # every read is in ONE read-only REPEATABLE READ transaction (a consistent snapshot)
+    assert "REPEATABLE READ" in seen[0][1] and "READ ONLY" in seen[0][1]
+    assert len(seen) >= 3 and len({c for c, _ in seen}) == 1
     assert r["model_version"] == lc.v2
     assert r["shadow_thresholds"] == {"flag": 40, "block": 80}
     o = r["overall"]
@@ -495,6 +675,16 @@ def test_compare_shadow_on_synthetic_results(lc: LC) -> None:
     assert per["card"]["active"]["pr_auc"] == pytest.approx(
         average_precision_score([1, 0], [92, 5])
     )
+    # the active side per active model version actually recorded on the rows
+    assert r["active_versions"] == sorted([lc.v1, lc.v3])
+    pv = r["per_active_version"]
+    assert set(pv) == {lc.v1, lc.v3}
+    for v, pt in ((lc.v1, "transfer"), (lc.v3, "card")):  # same rows -> same numbers
+        for k in ("n_scored", "n_labelled", "n_fraud", "label_coverage", "active", "shadow"):
+            assert pv[v][k] == per[pt][k], (v, k)
+        assert pv[v]["disagreement_rate"] == per[pt]["disagreement_rate"]
+        assert pv[v]["score_correlation"] == pytest.approx(per[pt]["score_correlation"])
+        assert pv[v]["mean_abs_score_diff"] == pytest.approx(per[pt]["mean_abs_score_diff"])
     # an empty window reports zero counts and no metrics instead of failing
     empty = compare_shadow(lc.engine, lc.v2, 1, now=now)["overall"]
     assert empty["n_scored"] == 0 and empty["label_coverage"] is None
@@ -540,7 +730,8 @@ def test_cli_models_flow(cli_env: LC, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "n_scored" in _run("models", "compare", lc.v2, "--days", "14")
     _run("models", "rollback", *who, code=2)  # v1 was the initial activation
     monkeypatch.setenv("FRAUD_SHADOW_PERIOD_DAYS", "0")
-    _run("models", "activate", lc.v2, *who)
+    out = _run("models", "activate", lc.v2, *who)
+    assert "model_can_block=False" in out
     assert lc.current().active_model_version == lc.v2
     assert lc.v1 in _run("models", "rollback", *who)
     assert lc.current().active_model_version == lc.v1
@@ -560,6 +751,31 @@ def test_cli_ensure_partitions(cli_env: LC) -> None:
             ).scalars()
         )
     assert {"transactions_2031_11", "transactions_2031_12", "transactions_2032_01"} <= names
+
+
+def test_cli_ensure_partitions_errors(
+    cli_env: LC, app_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the least-privilege role cannot run DDL: exit 2 with the owner-role hint
+    monkeypatch.setenv("FRAUD_DATABASE_URL", app_engine.url.render_as_string(hide_password=False))
+    out = _run("db", "ensure-partitions", "--from", "2033-01-01", "--months-ahead", "0", code=2)
+    assert "owner role" in out
+    # an unreachable database is not a privilege problem: exit 1, type only
+    monkeypatch.setenv("FRAUD_DATABASE_URL", "postgresql+psycopg://u:secret-pw@127.0.0.1:1/x")
+    out = _run("db", "ensure-partitions", "--months-ahead", "0", code=1)
+    assert "OperationalError" in out and "owner" not in out and "secret-pw" not in out
+
+
+@pytest.mark.parametrize("cmd", [("models", "list"), ("models", "show", "v")])
+def test_cli_models_reads_report_db_errors_without_detail(
+    cli_env: LC, monkeypatch: pytest.MonkeyPatch, cmd: tuple[str, ...]
+) -> None:
+    monkeypatch.setenv("FRAUD_DATABASE_URL", "postgresql+psycopg://u:secret-pw@127.0.0.1:1/x")
+    res = CliRunner().invoke(cli_app, list(cmd))
+    assert res.exit_code == 1, res.output
+    assert "error: database error (OperationalError)" in res.output
+    assert "secret-pw" not in res.output and "127.0.0.1" not in res.output
+    assert isinstance(res.exception, SystemExit)  # a clean exit, not an unhandled exception
 
 
 def _bank_history(engine: Engine) -> None:

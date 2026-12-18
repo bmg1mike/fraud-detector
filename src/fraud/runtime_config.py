@@ -29,6 +29,8 @@ _ALLOWED = frozenset(
         "rules",
     }
 )
+# Only the governed model lifecycle (fraud.model.registry) may publish these.
+_MODEL_KEYS = frozenset({"active_model_version", "shadow_model_version"})
 DEFAULT_RULES_VERSION = "rules-0"
 _NEXT_VERSION = (
     "SELECT nextval(pg_get_serial_sequence('runtime_config_versions', 'config_version'))"
@@ -131,14 +133,18 @@ class ConfigStore:
     def settings(self) -> Settings:
         return self._settings
 
+    def latest(self, conn: Connection) -> RuntimeConfig:
+        """The latest config as read on ``conn`` (no lock, no cache)."""
+        latest = _latest(conn)
+        return _to_config(0, _default_payload()) if latest is None else _to_config(*latest)
+
     def lock(self, conn: Connection) -> RuntimeConfig:
         """Take the publish lock in ``conn``'s transaction and return the latest config.
 
         The lock is held until that transaction ends, so a caller can check the config, change
         other rows and ``publish(..., conn=conn)`` (which re-enters the lock) atomically."""
         conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LOCK_KEY})
-        latest = _latest(conn)
-        return _to_config(0, _default_payload()) if latest is None else _to_config(*latest)
+        return self.latest(conn)
 
     def publish(
         self,
@@ -147,14 +153,24 @@ class ConfigStore:
         reason: str,
         *,
         conn: Connection | None = None,
+        _governed: bool = False,
     ) -> RuntimeConfig:
         """Append a new config version and its ``config_change`` audit row atomically.
 
         With ``conn`` the publish joins the caller's transaction (the caller commits; this
-        store's cache is left alone and catches up at its next refresh)."""
+        store's cache is left alone and catches up at its next refresh).
+
+        ``active_model_version`` / ``shadow_model_version`` are refused unless ``_governed``:
+        only the model lifecycle in ``fraud.model.registry`` passes it, after its checks
+        (register -> shadow -> approve -> activate, rollback)."""
         unknown = set(changes) - _ALLOWED
         if unknown:
             raise ValueError(f"unknown config keys: {sorted(unknown)}")
+        if not _governed and _MODEL_KEYS & set(changes):
+            raise ValueError(
+                "model versions change only through the model lifecycle "
+                "(`fraud models shadow / approve / activate / rollback / retire`)"
+            )
         if not changed_by.strip() or not reason.strip():
             raise ValueError("changed_by and reason are required")
         new_rules: list[dict[str, Any]] | None = None

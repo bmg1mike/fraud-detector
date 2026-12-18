@@ -24,7 +24,7 @@ from sqlalchemy import Connection, Engine, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from fraud.audit import AuditRecord
-from fraud.config import Settings
+from fraud.config import RuntimeConfig, Settings
 from fraud.db.repo import (
     AuditRow,
     ShadowSummary,
@@ -226,13 +226,17 @@ def _require_who(by: str, reason: str) -> None:
         raise LifecycleError("--by and --reason are required")
 
 
-def _locked(conn: Connection, version: str) -> ModelRecord:
-    row = conn.execute(
-        select(model_registry).where(model_registry.c.model_version == version).with_for_update()
-    ).first()
+def _read(conn: Connection, version: str, *, lock: bool = True) -> ModelRecord:
+    q = select(model_registry).where(model_registry.c.model_version == version)
+    row = conn.execute(q.with_for_update() if lock else q).first()
     if row is None:
         raise LifecycleError(f"unknown model {version!r}")
     return ModelRecord(**row._mapping)
+
+
+def _require_exists(engine: Engine, version: str) -> None:
+    if get_model(engine, version) is None:
+        raise LifecycleError(f"unknown model {version!r}")
 
 
 def _require_status(rec: ModelRecord, allowed: str, action: str) -> None:
@@ -285,7 +289,8 @@ def _recommended(rec: ModelRecord) -> tuple[int, int]:
 
 
 def _preflight(settings: Settings, version: str) -> None:
-    """Load the artifacts as the API will, so a broken model is never switched on."""
+    """Load the artifacts as the API will, so a broken model is never switched on. Callers run
+    it BEFORE taking the config lock (loading is slow) and re-check status under the lock."""
     try:
         LoadedModel.load(Path(settings.model_dir) / version, version, settings)
     except ModelUnavailable as e:
@@ -310,6 +315,11 @@ def _thresholds_json(flag: int, block: int) -> dict[str, int]:
     return {"flag": flag, "block": block}
 
 
+def _shadowed_by(conn: Connection, version: str) -> str | None:
+    rows = list_audit(conn, ("model_shadow_started",), entity_id=version)
+    return None if not rows else str(rows[-1].payload.get("by"))
+
+
 def start_shadow(
     engine: Engine,
     config: ConfigStore,
@@ -321,12 +331,15 @@ def start_shadow(
 ) -> None:
     """candidate -> shadow: sets ``shadow_since`` and publishes ``shadow_model_version``.
 
-    One model is in shadow at a time: retire or activate the current one first."""
+    One model is in shadow at a time: retire or activate the current one first. A model whose
+    artifacts cannot be loaded is refused."""
     _require_who(by, reason)
     t = _aware(now)
+    _require_exists(engine, version)
+    _preflight(config.settings, version)
     with engine.begin() as conn:
         cfg = config.lock(conn)
-        rec = _locked(conn, version)
+        rec = _read(conn, version)
         _require_status(rec, CANDIDATE, "start shadow")
         other = conn.execute(
             select(model_registry.c.model_version).where(
@@ -338,7 +351,9 @@ def start_shadow(
             raise LifecycleError(
                 f"model {current} is already in shadow; activate or retire it first"
             )
-        new = config.publish({"shadow_model_version": version}, by, reason, conn=conn)
+        new = config.publish(
+            {"shadow_model_version": version}, by, reason, conn=conn, _governed=True
+        )
         _update_model(
             conn, rec, {"status": SHADOW, "shadow_since": t}, "model_shadow_started", by, reason,
             {"shadow_since": t, "config_version": new.config_version},
@@ -357,11 +372,12 @@ def approve(
     the end of the shadow period.
 
     Open (review H12, owner decision §9.4): ``by`` is not checked against whoever registered or
-    shadowed the model, and is self-declared."""
+    shadowed the model, and is self-declared. ``activate`` records whether one person did every
+    step (``same_person_shadowed_approved_activated``)."""
     _require_who(by, reason)
     t = _aware(now)
     with engine.begin() as conn:
-        rec = _locked(conn, version)
+        rec = _read(conn, version)
         _require_status(rec, SHADOW, "be approved")
         if rec.approved_by is not None:
             raise LifecycleError(f"model {version} is already approved by {rec.approved_by}")
@@ -387,17 +403,19 @@ def activate(
 
     Publishes ``active_model_version`` with the model's recommended thresholds (unless
     ``keep_thresholds``) and clears the shadow, in one config version. The old active model
-    becomes ``retired``. The audit row records the previous version and the thresholds in force
-    before the switch, which ``rollback`` restores.
+    becomes ``retired``. The audit row records the previous version, the thresholds and the
+    ``model_can_block`` in force before the switch, which ``rollback`` restores.
 
     ``initial`` (ruling R2): the go-live path for the first model. Allowed only if no model has
     ever been active; still needs the approval; skips the shadow-period check, and the audit
     row says so."""
     _require_who(by, reason)
     t = _aware(now)
+    _require_exists(engine, version)
+    _preflight(settings, version)
     with engine.begin() as conn:
         cfg = config.lock(conn)
-        rec = _locked(conn, version)
+        rec = _read(conn, version)
         if initial and _ever_active(conn):
             raise LifecycleError(
                 "--initial is only allowed when no model has ever been active; use the "
@@ -421,11 +439,11 @@ def activate(
             changes.update(flag_threshold=flag, block_threshold=block)
         if cfg.shadow_model_version == version:
             changes["shadow_model_version"] = None
-        _preflight(settings, version)
         old = cfg.active_model_version
-        new = config.publish(changes, by, reason, conn=conn)
+        shadowed_by = _shadowed_by(conn, version)
+        new = config.publish(changes, by, reason, conn=conn, _governed=True)
         if old is not None and old != version:
-            old_rec = _locked(conn, old)
+            old_rec = _read(conn, old)
             if old_rec.status == ACTIVE:
                 _update_model(
                     conn, old_rec, {"status": RETIRED}, "model_retired", by, reason,
@@ -443,12 +461,16 @@ def activate(
                 "shadow_period_skipped": initial,
                 "shadow_since": rec.shadow_since,
                 "shadow_period_days": settings.shadow_period_days,
+                "shadowed_by": shadowed_by,
                 "approved_by": rec.approved_by,
                 "approved_at": rec.approved_at,
+                "same_person_shadowed_approved_activated": shadowed_by == rec.approved_by == by,
                 "previous_active_version": old,
                 "previous_thresholds": _thresholds_json(cfg.flag_threshold, cfg.block_threshold),
+                "previous_model_can_block": cfg.model_can_block,
                 "thresholds": _thresholds_json(new.flag_threshold, new.block_threshold),
                 "thresholds_source": "kept" if keep_thresholds else "model",
+                "model_can_block": new.model_can_block,
                 "config_version": new.config_version,
             },
         )
@@ -465,6 +487,35 @@ def _activation_stack(conn: Connection) -> list[AuditRow]:
     return stack
 
 
+def _rollback_plan(conn: Connection, cfg: RuntimeConfig) -> tuple[str, str, AuditRow]:
+    """(active version to undo, version to restore, the activation row being undone)."""
+    bad = cfg.active_model_version
+    if bad is None:
+        raise LifecycleError("there is no active model to roll back")
+    stack = _activation_stack(conn)
+    if not stack or stack[-1].payload.get("model_version") != bad:
+        raise LifecycleError(
+            f"the active model {bad} was not set by `fraud models activate`; "
+            "cannot roll back safely"
+        )
+    top = stack[-1]
+    target = top.payload.get("previous_active_version")
+    if target is None:
+        raise LifecycleError(
+            f"no previous active model to roll back to ({bad} was the first activation)"
+        )
+    return bad, str(target), top
+
+
+def _check_restorable(rec: ModelRecord) -> None:
+    _require_status(rec, RETIRED, "be restored by a rollback")
+    if rec.approved_by is None or rec.activated_at is None:
+        raise LifecycleError(
+            f"model {rec.model_version} was never approved and activated through the "
+            "lifecycle; a rollback cannot restore it"
+        )
+
+
 def rollback(
     engine: Engine,
     config: ConfigStore,
@@ -474,64 +525,58 @@ def rollback(
     now: datetime | None = None,
 ) -> str:
     """Emergency undo of the latest activation (no shadow checks, audited): the version that
-    was active before it comes back with the thresholds in force before it (review M5). A
-    second rollback undoes the activation before that, never re-activating the bad model.
-    Returns the restored version."""
+    was active before it comes back with the thresholds and ``model_can_block`` in force before
+    it (review M5). A second rollback undoes the activation before that, never re-activating
+    the bad model. Only a model that was approved and activated through the lifecycle can be
+    restored. Returns the restored version."""
     _require_who(by, reason)
     t = _aware(now)
+    # Plan and load the target WITHOUT the lock (loading is slow), then re-check under it.
+    with engine.connect() as conn:
+        bad, target, _ = _rollback_plan(conn, config.latest(conn))
+        _check_restorable(_read(conn, target, lock=False))
+    _preflight(config.settings, target)
     with engine.begin() as conn:
         cfg = config.lock(conn)
-        bad_version = cfg.active_model_version
-        if bad_version is None:
-            raise LifecycleError("there is no active model to roll back")
-        stack = _activation_stack(conn)
-        if not stack or stack[-1].payload.get("model_version") != bad_version:
+        bad_now, target_now, top = _rollback_plan(conn, cfg)
+        if (bad_now, target_now) != (bad, target):
             raise LifecycleError(
-                f"the active model {bad_version} was not set by `fraud models activate`; "
-                "cannot roll back safely"
+                "the active model changed while the rollback was being prepared; run it again"
             )
-        top = stack[-1]
-        target_version = top.payload.get("previous_active_version")
-        if target_version is None:
-            raise LifecycleError(
-                f"no previous active model to roll back to ({bad_version} was the first activation)"
-            )
-        target = _locked(conn, target_version)
-        _require_status(target, RETIRED, "be restored by a rollback")
-        bad = _locked(conn, bad_version)
-        _preflight(config.settings, target_version)
+        target_rec = _read(conn, target)
+        _check_restorable(target_rec)
+        bad_rec = _read(conn, bad)
         th = top.payload["previous_thresholds"]
-        new = config.publish(
-            {
-                "active_model_version": target_version,
-                "flag_threshold": int(th["flag"]),
-                "block_threshold": int(th["block"]),
-            },
-            by,
-            reason,
-            conn=conn,
-        )
+        changes: dict[str, Any] = {
+            "active_model_version": target,
+            "flag_threshold": int(th["flag"]),
+            "block_threshold": int(th["block"]),
+        }
+        previous_block = top.payload.get("previous_model_can_block")
+        if isinstance(previous_block, bool):
+            changes["model_can_block"] = previous_block
+        new = config.publish(changes, by, reason, conn=conn, _governed=True)
         _update_model(
-            conn, bad, {"status": RETIRED}, "model_retired", by, reason,
-            {"replaced_by": target_version, "rollback": True,
-             "config_version": new.config_version},
+            conn, bad_rec, {"status": RETIRED}, "model_retired", by, reason,
+            {"replaced_by": target, "rollback": True, "config_version": new.config_version},
         )  # fmt: skip
         _update_model(
             conn,
-            target,
+            target_rec,
             {"status": ACTIVE, "activated_at": t},
             "model_rolled_back",
             by,
             reason,
             {
-                "from_version": bad_version,
-                "to_version": target_version,
+                "from_version": bad,
+                "to_version": target,
                 "thresholds": _thresholds_json(new.flag_threshold, new.block_threshold),
+                "model_can_block": new.model_can_block,
                 "undoes_audit_id": top.id,
                 "config_version": new.config_version,
             },
         )
-    return str(target_version)
+    return target
 
 
 def retire(
@@ -549,7 +594,7 @@ def retire(
     t = _aware(now)
     with engine.begin() as conn:
         cfg = config.lock(conn)
-        rec = _locked(conn, version)
+        rec = _read(conn, version)
         if rec.status == ACTIVE or cfg.active_model_version == version:
             raise LifecycleError(
                 f"model {version} is the active model; activate a replacement or roll back"
@@ -558,7 +603,9 @@ def retire(
             raise LifecycleError(f"model {version} is already retired")
         config_version = None
         if cfg.shadow_model_version == version:
-            new = config.publish({"shadow_model_version": None}, by, reason, conn=conn)
+            new = config.publish(
+                {"shadow_model_version": None}, by, reason, conn=conn, _governed=True
+            )
             config_version = new.config_version
         _update_model(
             conn, rec, {"status": RETIRED}, "model_retired", by, reason,
@@ -567,6 +614,8 @@ def retire(
 
 
 # ---------------------------------------------------------------- shadow comparison
+
+_Labelled = tuple[str, str, int, int, Label]  # payment type, active version, a, s, label
 
 
 def _ranking(y: np.ndarray, s: np.ndarray) -> tuple[float | None, dict[str, float] | None]:
@@ -582,10 +631,10 @@ def _rate(k: int, n: int) -> float | None:
     return k / n if n else None
 
 
-def _slice(agg: ShadowSummary, labelled: list[tuple[str, int, int, Label]]) -> dict[str, Any]:
-    y = np.array([1 if lab is Label.FRAUD else 0 for *_, lab in labelled], dtype=int)
-    a = np.array([r[1] for r in labelled], dtype=float)
-    s = np.array([r[2] for r in labelled], dtype=float)
+def _slice(agg: ShadowSummary, labelled: list[_Labelled]) -> dict[str, Any]:
+    y = np.array([1 if r[4] is Label.FRAUD else 0 for r in labelled], dtype=int)
+    a = np.array([r[2] for r in labelled], dtype=float)
+    s = np.array([r[3] for r in labelled], dtype=float)
     a_auc, a_rec = _ranking(y, a)
     s_auc, s_rec = _ranking(y, s)
     n = agg.n
@@ -617,7 +666,9 @@ def compare_shadow(
     engine: Engine, version: str, days: int, *, now: datetime | None = None
 ) -> dict[str, Any]:
     """Shadow vs active over the shadow window (the last ``days`` days, not before
-    ``shadow_since``), overall and per payment type. Read-only.
+    ``shadow_since``): overall, per payment type and per ACTIVE model version recorded on the
+    rows (the active model can change during a shadow period; ``overall`` mixes them). All
+    reads share one read-only REPEATABLE READ snapshot.
 
     - Rates and disagreement use every row scored with this shadow model. Decisions are
       model-only levels (allow/flag/block, ignoring rules and ``model_can_block``): the active
@@ -629,20 +680,24 @@ def compare_shadow(
     if days <= 0:
         raise ValueError("days must be positive")
     t = _aware(now)
-    rec = get_model(engine, version)
-    if rec is None:
-        raise LifecycleError(f"unknown model {version!r}")
-    if rec.shadow_since is None:
-        raise LifecycleError(f"model {version} has never been in shadow")
-    flag, block = _recommended(rec)
-    start = max(rec.shadow_since, t - timedelta(days=days))
     with engine.connect() as conn:
+        conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        rec = _read(conn, version, lock=False)
+        if rec.shadow_since is None:
+            raise LifecycleError(f"model {version} has never been in shadow")
+        flag, block = _recommended(rec)
+        start = max(rec.shadow_since, t - timedelta(days=days))
         aggs = shadow_summary(conn, version, start, t, flag, block)
         labelled = shadow_labelled(conn, version, start, t)
     overall = next(
-        (a for a in aggs if a.payment_type is None),
-        ShadowSummary(None, 0, 0, 0, 0, 0, 0, 0, None, None),
+        (a for a in aggs if a.payment_type is None and a.active_version is None),
+        ShadowSummary(None, None, 0, 0, 0, 0, 0, 0, 0, None, None),
     )
+    per_version = {
+        str(a.active_version): _slice(a, [r for r in labelled if r[1] == a.active_version])
+        for a in aggs
+        if a.active_version is not None
+    }
     return {
         "model_version": version,
         "window": {"start": start.isoformat(), "end": t.isoformat(), "days": days},
@@ -653,4 +708,6 @@ def compare_shadow(
             for a in aggs
             if a.payment_type is not None
         },
+        "active_versions": sorted(per_version),
+        "per_active_version": per_version,
     }

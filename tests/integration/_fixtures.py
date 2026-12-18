@@ -9,6 +9,7 @@ from typing import Any
 
 import lightgbm as lgb
 import pytest
+from _governance import publish_model_versions
 from _synth import synthetic_frame
 from sqlalchemy import Connection, Engine, text
 
@@ -78,7 +79,7 @@ class Env:
         )
 
     def publish(self, **changes: Any) -> None:
-        self.admin_config.publish(changes, "tester", "test setup")
+        publish_model_versions(self.admin_config, changes)  # test-only: may set model keys
         self.config_clock[0] += 3600  # the service's store refreshes on its next read
 
 
@@ -102,7 +103,8 @@ def env(
         )
     version = _register(pg_engine, settings, trained)
     admin_config = ConfigStore(pg_engine, settings)
-    admin_config.publish(
+    publish_model_versions(
+        admin_config,
         {"active_model_version": version, "flag_threshold": FLAG, "block_threshold": BLOCK},
         "tester",
         "test setup",

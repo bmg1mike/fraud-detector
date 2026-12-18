@@ -45,6 +45,7 @@ class Settings(BaseSettings):
 
     receiver_memory: int = 1000
     label_maturity_days: int = 30
+    # Spec §12 default. PLACEHOLDER (owner-owned): the bank confirms the minimum shadow period.
     shadow_period_days: int = 14
 
     metrics_token: SecretStr | None = None  # if set, GET /metrics requires this bearer token

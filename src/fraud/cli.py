@@ -49,7 +49,10 @@ app.add_typer(db_app, name="db")
 def train(
     source: str = typer.Option(..., "--source", help="sparkov or bank"),
     data: Annotated[list[Path] | None, typer.Option("--data", help="Sparkov CSV(s).")] = None,
-    currency: str = typer.Option("NGN", "--currency", help="Currency label for sparkov rows."),
+    currency: Annotated[
+        str | None,
+        typer.Option("--currency", help="Currency label for sparkov rows (default: home)."),
+    ] = None,
     until: Annotated[
         datetime | None, typer.Option("--until", help="Bank: train before this.")
     ] = None,
@@ -67,11 +70,11 @@ def retrain(
     """Retrain on the bank's own labelled history and register a CANDIDATE (run monthly).
 
     Never shadows or activates: promotion is `fraud models shadow`, `approve`, `activate`."""
-    _train_and_register("bank", None, "NGN", until)
+    _train_and_register("bank", None, None, until)
 
 
 def _train_and_register(
-    source: str, data: list[Path] | None, currency: str, until: datetime | None
+    source: str, data: list[Path] | None, currency: str | None, until: datetime | None
 ) -> None:
     from fraud.training.build import frame_from_bank, frame_from_labelled
     from fraud.training.datasets.sparkov import load_sparkov
@@ -83,7 +86,8 @@ def _train_and_register(
         if source == "sparkov":
             if not data:
                 raise ValueError("--data PATH... is required for --source sparkov")
-            frame = frame_from_labelled(load_sparkov(data, currency), settings)
+            label = currency or settings.home_currency
+            frame = frame_from_labelled(load_sparkov(data, label), settings)
             mask = SPARKOV_FEATURE_MASK
         elif source == "bank":
             if until is None:
@@ -332,10 +336,20 @@ def _iso(dt: datetime | None) -> str:
 
 
 def _switched(store: ConfigStore, what: str) -> None:
-    c = store.current()
+    """Echo the config the change produced. The change is already committed at this point."""
+    try:
+        c = store.current()
+    except SQLAlchemyError as e:  # never echo DB exception text
+        typer.echo(
+            f"{what}: committed, but the config cannot be read back "
+            f"(database error {type(e).__name__}); check with `fraud config show`",
+            err=True,
+        )
+        raise typer.Exit(1) from e
     typer.echo(
         f"{what}: config version {c.config_version}, active={c.active_model_version} "
-        f"shadow={c.shadow_model_version} flag={c.flag_threshold} block={c.block_threshold}; "
+        f"shadow={c.shadow_model_version} flag={c.flag_threshold} block={c.block_threshold} "
+        f"model_can_block={c.model_can_block}; "
         f"API workers switch within {store.settings.config_refresh_seconds}s"
     )
 
@@ -346,12 +360,12 @@ def models_list() -> None:
     from fraud.model.registry import list_models
 
     settings, engine = _engine()
-    c = ConfigStore(engine, settings).current()
+    c, models = _governed(lambda: (ConfigStore(engine, settings).current(), list_models(engine)))
     typer.echo(
         f"config_version={c.config_version} active={c.active_model_version} "
-        f"shadow={c.shadow_model_version}"
+        f"shadow={c.shadow_model_version} model_can_block={c.model_can_block}"
     )
-    for m in list_models(engine):
+    for m in models:
         th = m.thresholds or {}
         typer.echo(
             "\t".join(
@@ -375,7 +389,7 @@ def models_show(version: str = typer.Argument(...)) -> None:
     from fraud.model.registry import get_model
 
     _, engine = _engine()
-    rec = get_model(engine, version)
+    rec = _governed(lambda: get_model(engine, version))
     if rec is None:
         typer.echo(f"error: unknown model {version!r}", err=True)
         raise typer.Exit(2)
@@ -495,6 +509,8 @@ def models_compare(
 
 # ---------------------------------------------------------------- db
 
+_INSUFFICIENT_PRIVILEGE = "42501"  # SQLSTATE
+
 
 @db_app.command("ensure-partitions")
 def db_ensure_partitions(
@@ -506,7 +522,8 @@ def db_ensure_partitions(
 ) -> None:
     """Create the monthly `transactions` partitions (idempotent; run monthly).
 
-    Needs the database OWNER role: the service role fraud_app cannot run DDL."""
+    Needs the database OWNER role: the service role fraud_app cannot run DDL. Exit codes:
+    0 ok; 1 database error (e.g. unreachable); 2 insufficient privilege (not the owner)."""
     from fraud.db.partitions import ensure_partitions
 
     _, engine = _engine()
@@ -514,11 +531,14 @@ def db_ensure_partitions(
     try:
         with engine.begin() as conn:
             names = ensure_partitions(conn, start, months_ahead)
-    except SQLAlchemyError as e:
-        typer.echo(
-            f"error: cannot create partitions ({type(e).__name__}); this needs the database "
-            "owner role",
-            err=True,
-        )
-        raise typer.Exit(2) from e
+    except SQLAlchemyError as e:  # never echo DB exception text
+        if getattr(getattr(e, "orig", None), "sqlstate", None) == _INSUFFICIENT_PRIVILEGE:
+            typer.echo(
+                "error: cannot create partitions (insufficient privilege); run this with the "
+                "database owner role",
+                err=True,
+            )
+            raise typer.Exit(2) from e
+        typer.echo(f"error: database error ({type(e).__name__})", err=True)
+        raise typer.Exit(1) from e
     typer.echo(f"partitions ensured: {', '.join(names)}")

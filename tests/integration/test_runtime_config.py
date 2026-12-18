@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _governance import publish_model_versions
 from sqlalchemy import text
 from typer.testing import CliRunner
 
@@ -159,8 +160,11 @@ def test_rules_round_trip_lossless(engine: Any, settings: Settings) -> None:
 
 def test_model_versions_must_exist(engine: Any, settings: Settings) -> None:
     _model(engine, "m1")
-    c = ConfigStore(engine, settings).publish(
-        {"active_model_version": "m1", "shadow_model_version": "m1"}, "a", "r"
+    c = publish_model_versions(
+        ConfigStore(engine, settings),
+        {"active_model_version": "m1", "shadow_model_version": "m1"},
+        "a",
+        "r",
     )
     assert c.active_model_version == "m1"
 
@@ -309,12 +313,12 @@ def test_refresh_failure_serves_stale_then_recovers(engine: Any, settings: Setti
 def test_model_check_only_for_changed_keys_and_types(engine: Any, settings: Settings) -> None:
     _model(engine, "m1")
     store = ConfigStore(engine, settings)
-    store.publish({"active_model_version": "m1"}, "a", "r")
+    publish_model_versions(store, {"active_model_version": "m1"}, "a", "r")
     with engine.begin() as c:
         c.execute(text("DELETE FROM model_registry"))
     assert store.publish({"flag_threshold": 50}, "a", "r").active_model_version == "m1"
     with pytest.raises(ValueError):
-        store.publish({"shadow_model_version": 5}, "a", "r")
+        publish_model_versions(store, {"shadow_model_version": 5}, "a", "r")
 
 
 @pytest.mark.parametrize("bad", [None, 5, "abc", [5], [None]])
@@ -362,6 +366,28 @@ def test_publish_can_join_the_callers_transaction(engine: Any, settings: Setting
             ).scalar_one()
             == 0
         )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"active_model_version": "m1"},
+        {"shadow_model_version": "m1"},
+        {"active_model_version": None},
+        {"flag_threshold": 60, "shadow_model_version": None},
+    ],
+)
+def test_raw_publish_of_model_versions_refused(
+    engine: Any, settings: Settings, changes: dict[str, Any]
+) -> None:
+    """Model versions change only through the governed lifecycle (`fraud models ...`)."""
+    _model(engine, "m1")
+    with pytest.raises(ValueError, match="model lifecycle"):
+        ConfigStore(engine, settings).publish(changes, "a", "r")
+    with engine.connect() as c:
+        assert c.execute(text("SELECT count(*) FROM runtime_config_versions")).scalar_one() == 0
+    with pytest.raises(ValueError, match="does not exist"):  # governed: still validated
+        publish_model_versions(ConfigStore(engine, settings), {"active_model_version": "nope"})
 
 
 def test_cli_rules_load_bad_yaml_exit_2(cli_env: None, tmp_path: Path) -> None:

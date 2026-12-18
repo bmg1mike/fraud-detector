@@ -9,6 +9,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pytest
+from _governance import publish_model_versions
 from _synth import synthetic_frame
 from sqlalchemy import Engine, text
 
@@ -160,14 +161,18 @@ def test_provider_switches_version_on_config_change(reg: Engine, settings: Setti
     v2, _ = _register(reg, settings)
     clock = [0.0]
     store = ConfigStore(reg, settings, clock=lambda: clock[0])
-    store.publish({"active_model_version": v1, "shadow_model_version": v2}, "a", "r")
+    publish_model_versions(
+        store, {"active_model_version": v1, "shadow_model_version": v2}, "a", "r"
+    )
     p = ModelProvider(store, settings)
     p.preload()
     a1 = p.active()
     assert a1.version == v1 and p.active() is a1
     sh = p.shadow()
     assert sh is not None and sh.version == v2
-    store.publish({"active_model_version": v2, "shadow_model_version": None}, "a", "r")
+    publish_model_versions(
+        store, {"active_model_version": v2, "shadow_model_version": None}, "a", "r"
+    )
     clock[0] = 100.0
     assert p.active().version == v2
     assert p.shadow() is None
@@ -180,7 +185,9 @@ def test_shadow_load_failure_returns_none_and_logs_once(
     v2, _ = _register(reg, settings)
     (settings.model_dir / v2 / "model.txt").write_text("garbage")
     store = ConfigStore(reg, settings)
-    store.publish({"active_model_version": v1, "shadow_model_version": v2}, "a", "r")
+    publish_model_versions(
+        store, {"active_model_version": v1, "shadow_model_version": v2}, "a", "r"
+    )
     p = ModelProvider(store, settings)
     with caplog.at_level(logging.WARNING, logger="fraud"):
         assert p.shadow() is None
@@ -193,7 +200,7 @@ def test_active_load_failure_raises(reg: Engine, settings: Settings) -> None:
     v1, _ = _register(reg, settings)
     (settings.model_dir / v1 / "model.txt").unlink()
     store = ConfigStore(reg, settings)
-    store.publish({"active_model_version": v1}, "a", "r")
+    publish_model_versions(store, {"active_model_version": v1}, "a", "r")
     with pytest.raises(ModelUnavailable):
         ModelProvider(store, settings).active()
 
@@ -206,7 +213,7 @@ def test_bad_active_fails_closed_keeps_old_and_negative_caches(
     (settings.model_dir / v2 / "model.txt").write_text("garbage")
     clock = [0.0]
     store = ConfigStore(reg, settings, clock=lambda: clock[0])
-    store.publish({"active_model_version": v1}, "a", "r")
+    publish_model_versions(store, {"active_model_version": v1}, "a", "r")
     p = ModelProvider(store, settings, clock=lambda: clock[0])
     good = p.active()
     calls: list[str] = []
@@ -217,7 +224,7 @@ def test_bad_active_fails_closed_keeps_old_and_negative_caches(
         return real(cls, d, v, s)  # type: ignore[no-any-return]
 
     monkeypatch.setattr(LoadedModel, "load", classmethod(counting))
-    store.publish({"active_model_version": v2}, "a", "r")
+    publish_model_versions(store, {"active_model_version": v2}, "a", "r")
     clock[0] = 100.0
     for _ in range(3):
         with pytest.raises(ModelUnavailable):
@@ -227,7 +234,7 @@ def test_bad_active_fails_closed_keeps_old_and_negative_caches(
     with pytest.raises(ModelUnavailable):
         p.active()
     assert calls == [v2, v2]
-    store.publish({"active_model_version": v1}, "a", "r")
+    publish_model_versions(store, {"active_model_version": v1}, "a", "r")
     clock[0] = 2000.0
     assert p.active() is good
     assert calls == [v2, v2]  # served from cache, no disk read
@@ -238,9 +245,13 @@ def test_active_for_and_shadow_for_use_the_given_snapshot(reg: Engine, settings:
     v2, _ = _register(reg, settings)
     clock = [0.0]
     store = ConfigStore(reg, settings, clock=lambda: clock[0])
-    old = store.publish({"active_model_version": v1, "shadow_model_version": v2}, "a", "r")
+    old = publish_model_versions(
+        store, {"active_model_version": v1, "shadow_model_version": v2}, "a", "r"
+    )
     p = ModelProvider(store, settings)
-    store.publish({"active_model_version": v2, "shadow_model_version": None}, "a", "r")
+    publish_model_versions(
+        store, {"active_model_version": v2, "shadow_model_version": None}, "a", "r"
+    )
     clock[0] = 100.0
     assert p.active().version == v2 and p.shadow() is None
     assert p.active_for(old).version == v1  # the given snapshot wins over the current config
@@ -266,10 +277,12 @@ def test_prune_on_shadow_change(reg: Engine, settings: Settings) -> None:
     v3, _ = _register(reg, settings)
     clock = [0.0]
     store = ConfigStore(reg, settings, clock=lambda: clock[0])
-    store.publish({"active_model_version": v1, "shadow_model_version": v2}, "a", "r")
+    publish_model_versions(
+        store, {"active_model_version": v1, "shadow_model_version": v2}, "a", "r"
+    )
     p = ModelProvider(store, settings)
     p.preload()
-    store.publish({"shadow_model_version": v3}, "a", "r")
+    publish_model_versions(store, {"shadow_model_version": v3}, "a", "r")
     clock[0] = 100.0
     sh = p.shadow()
     assert sh is not None and sh.version == v3
