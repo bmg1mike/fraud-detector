@@ -1,0 +1,35 @@
+# Default rules. ALL are dry_run: they only log hits, never change decisions.
+# Every threshold below is a PLACEHOLDER for the bank to set before going active.
+rules:
+  - rule_id: AMOUNT_LIMIT_TRANSFER
+    description: Transfer above the single-payment limit  # placeholder value
+    conditions:
+      - {feature: amount, op: gt, value: 5000000}  # placeholder
+    action: block
+    mode: dry_run
+    reason: "Payment amount of {amount} exceeds the single-transfer limit"
+
+  - rule_id: VELOCITY_10M
+    description: Burst of payments in 10 minutes  # placeholder value
+    conditions:
+      - {feature: cnt_10m, op: gte, value: 5}  # placeholder
+    action: flag
+    mode: dry_run
+    reason: "{cnt_10m} payments from this sender in the last 10 minutes"
+
+  - rule_id: NEW_ACCOUNT_LARGE
+    description: Large payment from a newly opened account  # placeholder values
+    conditions:
+      - {feature: account_age_days, op: lt, value: 7}  # placeholder
+      - {feature: amount, op: gt, value: 200000}  # placeholder
+    action: flag
+    mode: dry_run
+    reason: "Sender account opened {account_age_days} days ago and amount is {amount}"
+
+  - rule_id: RECENT_CONFIRMED_FRAUD
+    description: Recent confirmed fraud on sender  # placeholder value
+    conditions:
+      - {feature: days_since_confirmed_fraud, op: lte, value: 90}  # placeholder
+    action: block
+    mode: dry_run
+    reason: "Confirmed fraud on this sender {days_since_fraud} days ago"

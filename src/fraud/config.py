@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 if TYPE_CHECKING:
-    from fraud.rules import Rule  # defined in Task 4
+    from fraud.rules import Rule
 
 
 class Settings(BaseSettings):

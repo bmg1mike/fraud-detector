@@ -54,8 +54,8 @@ files = ["src"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["fraud.rules", "lightgbm.*", "sklearn.*", "pandas.*", "testcontainers.*"]
-ignore_missing_imports = true  # fraud.rules is added in Task 4
+module = ["lightgbm.*", "sklearn.*", "pandas.*", "testcontainers.*"]
+ignore_missing_imports = true
 
 [dependency-groups]
 dev = [

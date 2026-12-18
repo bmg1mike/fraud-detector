@@ -180,6 +180,17 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
 
 FEATURE_ORDER: tuple[str, ...] = tuple(s.code for s in FEATURE_SPECS)
 
+# Keys that FeatureVector.context always contains (usable as rule-reason placeholders).
+CONTEXT_KEYS: frozenset[str] = frozenset(
+    {
+        "amount", "payment_type", "hour",
+        "avg_7d", "ratio_7d", "avg_30d", "ratio_30d", "z_30d",
+        "avg_30d_type", "ratio_30d_type", "z_30d_type",
+        "cnt_10m", "sum_10m", "cnt_1h", "sum_1h", "cnt_24h", "sum_24h",
+        "secs_since_prev", "distinct_receivers_24h", "account_age_days", "days_since_fraud",
+    }
+)  # fmt: skip
+
 # Features that must never be surfaced as an API reason.
 NO_REASON: frozenset[str] = frozenset(
     {"n_prior", "days_since_first_seen", "payment_type_idx", "channel_idx", "hour", "dow"}
