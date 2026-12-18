@@ -2,7 +2,8 @@
 
 Keys are ``profile:v1:{sender}`` with NO TTL (run Redis with ``maxmemory-policy noeviction``).
 A missing key while the store is ready is a cache miss: the profile is rebuilt from the sender's
-full history in Postgres and written back with SET NX.
+full history in Postgres and written back with SET NX. An unreadable (corrupt) value is treated as
+a missing key.
 """
 
 from __future__ import annotations
@@ -21,9 +22,9 @@ from sqlalchemy import Engine, text
 from fraud import metrics
 from fraud.config import Settings
 from fraud.db.repo import iter_events
-from fraud.profiles.events import LabelEvent, OutcomeEvent
+from fraud.profiles.events import LabelEvent, OutcomeEvent, event_time
 from fraud.profiles.profile import SenderProfile
-from fraud.profiles.replay import replay
+from fraud.profiles.replay import apply_event, replay
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +55,18 @@ def _text(raw: bytes | str) -> str:
 
 def profile_key(sender: str) -> str:
     return f"{KEY_PREFIX}{sender}"
+
+
+def _parse(sender: str, raw: bytes | str) -> SenderProfile | None:
+    """The stored profile, or None (a cache miss) when the value cannot be read."""
+    try:
+        return SenderProfile.from_json(_text(raw))
+    except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as e:
+        log.warning(
+            "unreadable profile in redis; treated as a cache miss",
+            extra={"sender_account_id": sender, "error": type(e).__name__},
+        )
+        return None
 
 
 class RedisProfileStore:
@@ -98,11 +111,30 @@ class RedisProfileStore:
             raise ProfileUnavailable(str(e)) from e
 
     def get(self, sender: str) -> SenderProfile | None:
+        """The cached profile, or None for a missing key. A corrupt value is a miss too, and is
+        deleted (only if unchanged meanwhile) so the cache-miss write-back can repair it."""
+        key = profile_key(sender)
         try:
-            raw = self._r.get(profile_key(sender))
+            raw = self._r.get(key)
+            if raw is None:
+                return None
+            profile = _parse(sender, raw)
+            if profile is None:
+                self._delete_if_unchanged(key, raw)
+            return profile
         except redis.RedisError as e:
             raise ProfileUnavailable(str(e)) from e
-        return None if raw is None else SenderProfile.from_json(_text(raw))
+
+    def _delete_if_unchanged(self, key: str, raw: bytes | str) -> None:
+        with self._r.pipeline() as pipe:
+            try:
+                pipe.watch(key)  # type: ignore[no-untyped-call]
+                if pipe.get(key) == raw:
+                    pipe.multi()
+                    pipe.delete(key)
+                    pipe.execute()
+            except redis.WatchError:
+                pass  # rewritten meanwhile: leave the new value
 
     def put_if_absent(self, profile: SenderProfile) -> bool:
         try:
@@ -149,9 +181,10 @@ class RedisProfileStore:
                     try:
                         pipe.watch(key)  # type: ignore[no-untyped-call]
                         raw = pipe.get(key)
-                        if raw is not None:
-                            profile = SenderProfile.from_json(_text(raw))
-                        elif loader is not None:
+                        cached = None if raw is None else _parse(sender, raw)
+                        if cached is not None:
+                            profile = cached
+                        elif loader is not None:  # missing or corrupt: a cache miss
                             try:
                                 profile = loader()
                             except Exception as e:
@@ -224,9 +257,12 @@ def load_profile(
     as_of: datetime,
     settings: Settings | None = None,
 ) -> SenderProfile:
-    """Profile from Redis when ready; a ready-but-missing key is a cache miss (DB replay, then
-    write back if non-empty). Redis not ready/unreachable falls back to the DB. Any failure
-    raises ProfileUnavailable."""
+    """Profile from Redis when ready; a ready-but-missing (or corrupt) key is a cache miss: one DB
+    replay of the sender's full history gives the profile before ``as_of`` (returned, for
+    scoring) and the full-history profile (written back if non-empty; caching the ``as_of`` one
+    would drop the sender's events at or after ``as_of`` from Redis for good). Redis not
+    ready/unreachable falls back to the DB (no write-back). Any failure raises
+    ProfileUnavailable."""
     cfg = settings if settings is not None else store._settings
     cache_miss = False
     try:
@@ -240,14 +276,17 @@ def load_profile(
         log.warning("redis unavailable; using db fallback", extra={"sender_account_id": sender})
     # DB path runs once, outside the Redis handler: its errors/timeouts must propagate.
     try:
-        profile = _from_db(engine, sender, cfg, as_of)
+        if cache_miss:
+            profile, full = _from_db_with_full(engine, sender, cfg, as_of)
+        else:
+            profile, full = _from_db(engine, sender, cfg, as_of), None
     except ProfileUnavailable:
         metrics.profile_source("unavailable")
         raise
     metrics.profile_source("db_fallback")
-    if cache_miss and (profile.n_prior > 0 or profile.confirmed_fraud_at is not None):
+    if full is not None and (full.n_prior > 0 or full.confirmed_fraud_at is not None):
         try:
-            store.put_if_absent(profile)
+            store.put_if_absent(full)
         except ProfileUnavailable:
             log.warning("profile write-back failed", extra={"sender_account_id": sender})
     return profile
@@ -258,3 +297,24 @@ def _from_db(engine: Engine, sender: str, settings: Settings, as_of: datetime) -
         return replay_sender_from_db(engine, sender, settings, as_of)
     except Exception as e:
         raise ProfileUnavailable(f"db fallback failed: {e}") from e
+
+
+def _from_db_with_full(
+    engine: Engine, sender: str, settings: Settings, as_of: datetime
+) -> tuple[SenderProfile, SenderProfile]:
+    """(profile before ``as_of``, full-history profile) from ONE replay of all the sender's
+    events: the snapshot is taken before the first event at or after ``as_of`` (the same events
+    ``replay_sender_from_db(until=as_of)`` replays)."""
+    try:
+        with engine.begin() as conn:
+            ms = int(settings.profile_db_fallback_timeout_ms)
+            conn.execute(text(f"SET LOCAL statement_timeout = {ms}"))
+            full = SenderProfile.empty(sender)
+            before: SenderProfile | None = None
+            for ev in iter_events(conn, sender_account_id=sender, until=None):
+                if before is None and event_time(ev) >= as_of:
+                    before = SenderProfile.from_json(full.to_json())
+                apply_event(full, ev, settings)
+    except Exception as e:
+        raise ProfileUnavailable(f"db fallback failed: {e}") from e
+    return (before if before is not None else SenderProfile.from_json(full.to_json())), full

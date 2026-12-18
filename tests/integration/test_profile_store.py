@@ -261,3 +261,55 @@ def test_update_on_evicted_key_old_txn_no_double_count(
 
     want = replay_sender_from_db(pg_engine, "S1", settings, until=None)
     assert p.to_json() == want.to_json()
+
+
+def test_cache_miss_write_back_is_the_full_history(
+    redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
+) -> None:
+    """A back-dated payment's cache miss scores on the history before it, but caches the FULL
+    history: a later payment already stored must not be lost from Redis (final review (c))."""
+    settings = _roomy(settings)
+    _insert(conn, make_txn, "t0", T0 - timedelta(hours=2))
+    _insert(conn, make_txn, "t1", T0 + timedelta(hours=1))  # stored before the late payment
+    conn.commit()
+    st = RedisProfileStore(redis_client, settings)
+    st.set_ready()
+    p = load_profile(st, pg_engine, "S1", T0, settings)
+    assert p.n_prior == 1  # scoring sees only what happened before T0
+    cached = st.get("S1")
+    from fraud.profiles.store import replay_sender_from_db
+
+    full = replay_sender_from_db(pg_engine, "S1", settings, until=None)
+    assert cached is not None and full.n_prior == 2
+    assert cached.to_json() == full.to_json()
+
+
+@pytest.mark.parametrize("raw", ["{not json", '{"sender_account_id": "S1"}', '"a string"'])
+def test_corrupt_profile_json_is_a_cache_miss(
+    redis_client: Any,
+    settings: Settings,
+    pg_engine: Any,
+    conn: Connection,
+    make_txn: Any,
+    raw: str,
+) -> None:
+    """Unreadable profile JSON in Redis is treated as a missing key (final review (d)): reads
+    fall back to the DB and repair the key; updates rebuild from the DB history."""
+    settings = _roomy(settings)
+    _insert(conn, make_txn, "t0", T0 - timedelta(hours=2))
+    _insert(conn, make_txn, "t1", T0 - timedelta(hours=1))
+    conn.commit()
+    st = RedisProfileStore(redis_client, settings, pg_engine)
+    st.set_ready()
+    redis_client.set("profile:v1:S1", raw)
+    assert st.get("S1") is None
+    p = load_profile(st, pg_engine, "S1", T0, settings)
+    assert p.n_prior == 2
+    repaired = st.get("S1")
+    assert repaired is not None and repaired.to_json() == p.to_json()
+
+    redis_client.set("profile:v1:S1", raw)
+    new = make_txn(transaction_id="t2", sender_account_id="S1", timestamp=T0)
+    assert st.update("S1", lambda q: q.apply_attempt(new, False, settings)).n_prior == 3
+    stored = st.get("S1")
+    assert stored is not None and stored.n_prior == 3
