@@ -235,3 +235,59 @@ def test_reason_codes_unique_and_nonempty():
     assert by["cnt_10m"] == "VELOCITY_10M"
     assert by["new_receiver"] == "NEW_RECEIVER"
     assert by["account_age_days"] == "ACCOUNT_AGE"
+
+
+def test_rarity_uses_utc_bucket_with_non_utc_bank_tz(settings, make_txn):
+    s = settings.model_copy(update={"bank_timezone": "Africa/Lagos"})  # UTC+1
+    t = datetime(2026, 3, 1, 3, 0, tzinfo=UTC)  # local hour 4
+    p = _mature(s, make_txn, [100, 100, 100, 100])
+    p.hour_hist = [0] * 24
+    p.hour_hist[3] = 4
+    v = compute_features(make_txn(timestamp=t), p, s).values
+    assert v["hour"] == 4
+    assert v["hour_rarity"] == 0.0
+
+
+def test_future_confirmed_fraud_not_known(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 100, 100])
+    p.confirmed_fraud_at = T + timedelta(days=2)
+    v = compute_features(make_txn(timestamp=T), p, settings).values
+    assert v["prior_confirmed_fraud"] == 0.0 and v["days_since_confirmed_fraud"] is None
+
+
+def test_no_lookahead_in_velocity(settings, make_txn):
+    p = SenderProfile.empty("a")
+    for i, dt in enumerate([timedelta(0), timedelta(minutes=5)]):
+        p.apply_attempt(
+            make_txn(transaction_id=f"f{i}", timestamp=T + dt, receiver_account_id=f"f{i}"),
+            False,
+            settings,
+        )
+    v = compute_features(make_txn(timestamp=T, receiver_account_id="me"), p, settings).values
+    assert v["cnt_10m"] == 0 and v["sum_24h"] == 0.0 and v["distinct_receivers_24h"] == 1
+
+
+def test_ten_minute_boundary(settings, make_txn):
+    p = SenderProfile.empty("a")
+    p.apply_attempt(
+        make_txn(transaction_id="b", timestamp=T - timedelta(minutes=10)), False, settings
+    )
+    p.apply_attempt(
+        make_txn(transaction_id="c", timestamp=T - timedelta(minutes=10, seconds=1)),
+        False,
+        settings,
+    )
+    v = compute_features(make_txn(timestamp=T), p, settings).values
+    assert v["cnt_10m"] == 1 and v["cnt_1h"] == 2
+
+
+def test_days_since_first_seen_none_without_first_seen(settings, make_txn):
+    v = compute_features(make_txn(timestamp=T), SenderProfile.empty("a"), settings).values
+    assert v["days_since_first_seen"] is None
+
+
+def test_warmup_masks_spend_context(settings, make_txn):
+    p = _profile(settings, make_txn, [100, 100, 100], days_back=2)
+    fv = compute_features(make_txn(timestamp=T), p, settings)
+    assert fv.in_warmup
+    assert fv.context["avg_30d"] == "n/a" and fv.context["ratio_30d"] == "n/a"

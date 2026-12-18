@@ -257,12 +257,13 @@ def compute_features(txn: Transaction, profile: SenderProfile, settings: Setting
         ("amt_ratio_30d_type", 30, txn.payment_type, "30d_type"),
     ):
         mean, ratio, z = _spend(profile, ts, days, ptype, amount)
-        masked = in_warmup
-        v[code] = None if masked else ratio
+        if in_warmup:
+            mean = ratio = z = None  # masked: no spend context in warm-up
+        v[code] = ratio
         ctx[f"avg_{key}"] = money(mean)
         ctx[f"ratio_{key}"] = _fmt(ratio)
         if key != "7d":
-            v[f"amt_z_{key}"] = None if masked else z
+            v[f"amt_z_{key}"] = z
             ctx[f"z_{key}"] = _fmt(z)
 
     # velocity (prior attempts only)
@@ -278,6 +279,7 @@ def compute_features(txn: Transaction, profile: SenderProfile, settings: Setting
         v["secs_since_prev"] = max(0.0, (ts - _utc(profile.last_ts)).total_seconds())
     ctx["secs_since_prev"] = _fmt(v["secs_since_prev"], 0)
     lo = ts - timedelta(hours=24)
+    # Deliberately includes the current receiver (so the count is >= 1).
     recv = {r[2] for r in profile.recent if lo <= r[0] < ts}
     recv.add(txn.receiver_account_id)
     v["distinct_receivers_24h"] = float(len(recv))
@@ -299,8 +301,9 @@ def compute_features(txn: Transaction, profile: SenderProfile, settings: Setting
     ctx["account_age_days"] = _fmt(age, 0)
 
     # timing and receiver (history based)
-    hr = None if in_warmup else _rarity(profile.hour_hist, local.hour)
-    dr = None if in_warmup else _rarity(profile.dow_hist, local.weekday())
+    # The profile buckets histograms in UTC, so look them up by UTC hour/weekday.
+    hr = None if in_warmup else _rarity(profile.hour_hist, ts.astimezone(UTC).hour)
+    dr = None if in_warmup else _rarity(profile.dow_hist, ts.astimezone(UTC).weekday())
     v["hour_rarity"] = hr
     v["dow_rarity"] = dr
     v["new_receiver"] = (
@@ -309,8 +312,9 @@ def compute_features(txn: Transaction, profile: SenderProfile, settings: Setting
 
     # fraud history
     cf = profile.confirmed_fraud_at
-    v["prior_confirmed_fraud"] = 0.0 if cf is None else 1.0
-    dcf = None if cf is None else max(0.0, (ts - _utc(cf)).total_seconds() / 86400)
+    known = cf is not None and _utc(cf) <= ts  # a later confirmation is not yet known
+    v["prior_confirmed_fraud"] = 1.0 if known else 0.0
+    dcf = (ts - _utc(cf)).total_seconds() / 86400 if known and cf is not None else None
     v["days_since_confirmed_fraud"] = dcf
     ctx["days_since_fraud"] = _fmt(dcf, 0)
 
