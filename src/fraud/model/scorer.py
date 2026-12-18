@@ -139,17 +139,35 @@ class ModelProvider:
     def _load(self, version: str) -> LoadedModel:
         return LoadedModel.load(self._settings.model_dir / version, version, self._settings)
 
-    def _prune(self, cfg: RuntimeConfig) -> None:
-        keep = {cfg.active_model_version, cfg.shadow_model_version}
+    def _with_current(self, cfg: RuntimeConfig) -> tuple[RuntimeConfig, ...]:
+        """The snapshot plus the provider's current config: pruning keeps the models of both."""
+        try:
+            return (cfg, self._store.current())
+        except Exception:
+            return (cfg,)
+
+    def _prune(self, *cfgs: RuntimeConfig) -> None:
+        keep = {v for c in cfgs for v in (c.active_model_version, c.shadow_model_version)}
+        actives = {c.active_model_version for c in cfgs}
+        shadows = {c.shadow_model_version for c in cfgs if c.shadow_model_version is not None}
         for v in [v for v in list(self._models) if v not in keep]:
             self._models.pop(v, None)
         with self._fail_lock:
-            self._shadow_failed &= {cfg.shadow_model_version or ""}
-            for v in [v for v in self._active_fail if v != cfg.active_model_version]:
-                del self._active_fail[v]
+            self._shadow_failed &= shadows
+            for v in [v for v in list(self._active_fail) if v not in actives]:
+                self._active_fail.pop(v, None)
 
     def active(self) -> LoadedModel:
+        """The active model of the current config."""
         cfg = self._store.current()
+        return self._active(cfg, (cfg,))
+
+    def active_for(self, cfg: RuntimeConfig) -> LoadedModel:
+        """The active model named by the given config snapshot, so one request can use a single
+        snapshot for thresholds, rules and models. Same fail-closed/negative-cache rules."""
+        return self._active(cfg, self._with_current(cfg))
+
+    def _active(self, cfg: RuntimeConfig, keep: tuple[RuntimeConfig, ...]) -> LoadedModel:
         v = cfg.active_model_version
         if v is None:
             raise ModelUnavailable("no active model configured")
@@ -169,16 +187,29 @@ class ModelProvider:
                         raise
                     self._models[v] = m
                     self._active_fail.pop(v, None)
-        self._prune(cfg)
+        self._prune(*keep)
         return m
 
     def shadow(self) -> LoadedModel | None:
-        v: str | None = None
+        """The shadow model of the current config, or None. Never raises."""
         try:
             cfg = self._store.current()
-            v = cfg.shadow_model_version
-            if v is None:
-                return None
+        except Exception:
+            log.warning("shadow model resolution failed", exc_info=True)
+            return None
+        return self._shadow(cfg, (cfg,))
+
+    def shadow_for(self, cfg: RuntimeConfig) -> LoadedModel | None:
+        """The shadow model named by the given config snapshot, or None. Never raises."""
+        return self._shadow(cfg, None)
+
+    def _shadow(
+        self, cfg: RuntimeConfig, keep: tuple[RuntimeConfig, ...] | None
+    ) -> LoadedModel | None:
+        v = cfg.shadow_model_version
+        if v is None:
+            return None
+        try:
             m = self._models.get(v)
             if m is not None:
                 return m
@@ -189,17 +220,14 @@ class ModelProvider:
                 m = self._models.get(v) or self._load(v)
                 self._models[v] = m
             if cfg.active_model_version in self._models:
-                self._prune(cfg)
+                self._prune(*(keep if keep is not None else self._with_current(cfg)))
             return m
         except Exception:
-            if v is not None:
-                with self._fail_lock:
-                    first = v not in self._shadow_failed
-                    self._shadow_failed.add(v)
-                if first:
-                    log.warning("shadow model %s failed to load; shadow disabled", v, exc_info=True)
-            else:
-                log.warning("shadow model resolution failed", exc_info=True)
+            with self._fail_lock:
+                first = v not in self._shadow_failed
+                self._shadow_failed.add(v)
+            if first:
+                log.warning("shadow model %s failed to load; shadow disabled", v, exc_info=True)
             return None
 
     def preload(self) -> None:

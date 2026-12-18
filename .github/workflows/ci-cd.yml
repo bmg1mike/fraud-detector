@@ -86,6 +86,10 @@ jobs:
         run: uv run mypy src
       - name: Unit and integration tests
         # Integration tests start real PostgreSQL and Redis through testcontainers on the runner's Docker.
+        env:
+          # p95 budget of the pipeline micro-benchmark (test_pipeline.py). Locally it defaults to
+          # NFR-1's 50 ms; shared runners are noisy, so CI only guards against gross regressions.
+          FRAUD_LATENCY_BUDGET_MS: "150"
         run: >-
           uv run pytest -m "not acceptance"
           --cov=fraud --cov-report=term --cov-report=xml

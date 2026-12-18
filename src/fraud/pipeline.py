@@ -15,17 +15,19 @@ import logging
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import Engine
 
 from fraud.audit import AuditRecord, scoring_audit_payload
-from fraud.config import Settings
+from fraud.config import RuntimeConfig, Settings
 from fraud.db import repo
 from fraud.decision import decide
 from fraud.domain import Decision, ScoreResult, Transaction, payload_hash
 from fraud.features.definitions import FeatureVector, compute_features
 from fraud.model.scorer import ModelProvider
-from fraud.profiles.store import RedisProfileStore, load_profile
+from fraud.profiles.profile import SenderProfile
+from fraud.profiles.store import RedisProfileStore, load_profile, replay_sender_from_db
 from fraud.reasons import build_reasons
 from fraud.rules.engine import evaluate_rules
 from fraud.runtime_config import ConfigStore
@@ -33,6 +35,10 @@ from fraud.runtime_config import ConfigStore
 log = logging.getLogger(__name__)
 
 AUDIT_KIND = "scoring"
+
+# NUMERIC(18,2) in the ledger: at most 16 integer digits and 2 decimal places.
+_MAX_AMOUNT = Decimal("9999999999999999.99")
+_CENT = Decimal("0.01")
 
 
 class InvalidTransaction(Exception):
@@ -54,6 +60,18 @@ def _utcnow() -> datetime:
 
 def _is_aware(dt: datetime) -> bool:
     return dt.tzinfo is not None and dt.utcoffset() is not None
+
+
+def _amount_error(amount: object) -> str | None:
+    if not isinstance(amount, Decimal) or not amount.is_finite():
+        return "must be a finite decimal"
+    if amount <= 0:
+        return "must be greater than 0"
+    if amount > _MAX_AMOUNT:
+        return f"must be at most {_MAX_AMOUNT} (16 integer digits)"
+    if amount != amount.quantize(_CENT):  # safe: |amount| < 1e16 fits the decimal context
+        return "must have at most 2 decimal places"
+    return None
 
 
 class ScoringService:
@@ -79,11 +97,9 @@ class ScoringService:
     def score(self, txn: Transaction, caller_id: str) -> ScoreResult:
         """Score ``txn`` (spec §4), or return its stored result if it was already scored.
 
-        Raises InvalidTransaction, IdempotencyConflict, ProfileUnavailable, ModelUnavailable and
-        repo.AmountOutOfRangeError; nothing is stored or applied to the profile when it raises.
-        ``latency_ms`` is measured from entry until the result is final (just before it is
-        persisted), so the response and the stored row are identical and a replay returns
-        exactly the same result.
+        Raises InvalidTransaction, IdempotencyConflict, ProfileUnavailable or ModelUnavailable;
+        nothing is stored or applied to the profile when it raises. One RuntimeConfig snapshot
+        is read per request and used for rules, thresholds, model_can_block and both models.
         """
         t0 = time.perf_counter()
         marks: dict[str, float] = {}
@@ -91,17 +107,22 @@ class ScoringService:
         def mark(stage: str) -> None:
             marks[stage] = (time.perf_counter() - t0) * 1000
 
-        # 1. validate (request shape; the arrival window is checked for new transactions only)
-        self._validate(txn)
-        # 2. idempotency: a known transaction_id is answered from storage (FR-4)
+        # 1. validate: every field error at once (the arrival window included)
+        errors = self._field_errors(txn)
+        window = self._window_error(txn)
+        if errors:
+            raise InvalidTransaction({**errors, **window})
+        # 2. idempotency: a known transaction_id is answered from storage (FR-4), so a replay is
+        #    not subject to the arrival window; a NEW transaction is
         digest = payload_hash(txn)
         stored = self._stored_result(txn.transaction_id, digest)
         if stored is not None:
             return stored
-        self._validate_window(txn)
+        if window:
+            raise InvalidTransaction(window)
         mark("validate")
 
-        cfg = self._config.current()
+        cfg = self._config.current()  # the ONE config snapshot for this request
         # 3. sender profile: Redis, else the DB fallback; raises ProfileUnavailable
         profile = load_profile(
             self._store, self._engine, txn.sender_account_id, txn.timestamp, self._settings
@@ -113,9 +134,9 @@ class ScoringService:
         rule_eval = evaluate_rules(cfg.rules, txn, fv)
         mark("features_rules")
         # 7. active model (raises ModelUnavailable), then the shadow model (never raises)
-        model = self._models.active()
+        model = self._models.active_for(cfg)
         out = model.predict(fv)
-        shadow_version, shadow_score = self._shadow(txn, fv)
+        shadow_version, shadow_score = self._shadow(txn, fv, cfg)
         mark("model")
         # 8. decide (rules escalate, never downgrade; score is always the model's)
         decision, source = decide(
@@ -140,6 +161,10 @@ class ScoringService:
             scored_at=self._now(),
             shadow_model_version=shadow_version,
             shadow_score=shadow_score,
+            # Time from entry until the result is final, just BEFORE persistence and the profile
+            # update. It is therefore not the NFR-1 end-to-end figure (Task 19's latency metric
+            # times the whole call); it is fixed so the response, the stored row and every
+            # idempotent replay carry the same value.
             latency_ms=(time.perf_counter() - t0) * 1000,
         )
         audit = AuditRecord(
@@ -176,14 +201,16 @@ class ScoringService:
         return result
 
     # ------------------------------------------------------------------ steps
-    def _validate(self, txn: Transaction) -> None:
+    def _field_errors(self, txn: Transaction) -> dict[str, str]:
+        """Request-shape errors (spec §5.2), checked before anything is read or written."""
         s = self._settings
         errors: dict[str, str] = {}
         for name in ("transaction_id", "sender_account_id", "receiver_account_id"):
             if not getattr(txn, name):
                 errors[name] = "must not be empty"
-        if not txn.amount.is_finite() or txn.amount <= 0:
-            errors["amount"] = "must be greater than 0"
+        amount_error = _amount_error(txn.amount)
+        if amount_error is not None:
+            errors["amount"] = amount_error
         if txn.currency != s.home_currency:
             errors["currency"] = f"must be the home currency {s.home_currency}"
         if txn.payment_type not in s.payment_types:
@@ -193,23 +220,24 @@ class ScoringService:
         opened = txn.sender_account_opened_at
         if opened is not None and not _is_aware(opened):
             errors["sender_account_opened_at"] = "must include a timezone"
-        if errors:
-            raise InvalidTransaction(errors)
+        return errors
 
-    def _validate_window(self, txn: Transaction) -> None:
+    def _window_error(self, txn: Transaction) -> dict[str, str]:
+        """The arrival-window error for ``timestamp``, if any (a naive one is reported above)."""
+        if not _is_aware(txn.timestamp):
+            return {}
         s = self._settings
         now = self._now()
         lo = now - timedelta(hours=s.max_past_age_hours)
         hi = now + timedelta(seconds=s.max_future_skew_seconds)
-        if not lo <= txn.timestamp <= hi:
-            raise InvalidTransaction(
-                {
-                    "timestamp": (
-                        f"must be at most {s.max_past_age_hours} hours in the past and "
-                        f"{s.max_future_skew_seconds} seconds in the future"
-                    )
-                }
+        if lo <= txn.timestamp <= hi:
+            return {}
+        return {
+            "timestamp": (
+                f"must be at most {s.max_past_age_hours} hours in the past and "
+                f"{s.max_future_skew_seconds} seconds in the future"
             )
+        }
 
     def _stored_result(self, transaction_id: str, digest: str) -> ScoreResult | None:
         with self._engine.connect() as conn:
@@ -226,10 +254,12 @@ class ScoringService:
             )
         return stored.result
 
-    def _shadow(self, txn: Transaction, fv: FeatureVector) -> tuple[str | None, int | None]:
-        """Score with the shadow model, if any. Never raises; never affects the decision."""
+    def _shadow(
+        self, txn: Transaction, fv: FeatureVector, cfg: RuntimeConfig
+    ) -> tuple[str | None, int | None]:
+        """Score with the snapshot's shadow model, if any. Never raises or affects the decision."""
         try:
-            shadow = self._models.shadow()
+            shadow = self._models.shadow_for(cfg)
             if shadow is None:
                 return None, None
             return shadow.version, shadow.predict_score_only(fv).score
@@ -245,13 +275,20 @@ class ScoringService:
 
         The scored row is already committed, so nothing here may fail the request: on any error
         ``profile_applied`` stays false and ``profiles reconcile`` applies it later
-        (``apply_attempt`` is idempotent per transaction_id)."""
-        settings = self._settings
+        (``apply_attempt`` is idempotent per transaction_id).
+
+        A missing Redis key is rebuilt by the service's own DB loader (the sender's FULL history
+        minus this transaction, which ``apply_attempt`` then adds once), whatever engine the store
+        was built with, so a known sender can never be reset to a near-empty profile."""
+        engine, settings = self._engine, self._settings
+        sender, tid = txn.sender_account_id, txn.transaction_id
+
+        def loader() -> SenderProfile:
+            return replay_sender_from_db(engine, sender, settings, until=None, exclude_txn=tid)
+
         try:
             self._store.update(
-                txn.sender_account_id,
-                lambda p: p.apply_attempt(txn, blocked, settings),
-                exclude_txn=txn.transaction_id,
+                sender, lambda p: p.apply_attempt(txn, blocked, settings), loader=loader
             )
             with self._engine.begin() as conn:
                 repo.mark_profile_applied(conn, txn.transaction_id)

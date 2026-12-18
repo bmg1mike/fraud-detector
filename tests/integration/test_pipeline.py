@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import statistics
 import threading
@@ -109,7 +110,13 @@ class _StubProvider(ModelProvider):
     def active(self) -> Any:
         return self._a if self._a is not None else self._real.active()
 
+    def active_for(self, cfg: Any) -> Any:
+        return self._a if self._a is not None else self._real.active_for(cfg)
+
     def shadow(self) -> Any:
+        return self._s
+
+    def shadow_for(self, cfg: Any) -> Any:
         return self._s
 
 
@@ -267,6 +274,36 @@ def _applied(engine: Engine, tid: str) -> bool:
 def _n_prior(env: Env, sender: str = "S1") -> int:
     p = env.store.get(sender)
     return 0 if p is None else p.n_prior
+
+
+SENSITIVE_LOG_KEYS = {"amount", "request", "body", "payload", "txn"}
+
+
+def _assert_logs_clean(records: list[logging.LogRecord], amount: str) -> None:
+    """Logs carry IDs only: no amount (raw or formatted) and no request body, in any record."""
+    assert records  # something was logged, so the check is not vacuous
+    shown = f"{Decimal(amount):,.2f}"
+    for rec in records:
+        attrs = {k: v for k, v in rec.__dict__.items() if not isinstance(v, int | float)}
+        blob = rec.getMessage() + repr(attrs)
+        assert amount not in blob and shown not in blob, attrs
+        assert not SENSITIVE_LOG_KEYS & set(rec.__dict__), attrs
+
+
+class _PublishOnFirstRead:
+    """Config store wrapper: a publish lands right after the pipeline's first config read."""
+
+    def __init__(self, inner: ConfigStore, hook: Any) -> None:
+        self._inner = inner
+        self._hook = hook
+        self._done = False
+
+    def current(self) -> Any:
+        cfg = self._inner.current()
+        if not self._done:
+            self._done = True
+            self._hook()
+        return cfg
 
 
 def _dead_store(settings: Settings, engine: Engine) -> RedisProfileStore:
@@ -510,23 +547,28 @@ def test_shadow_scored_but_not_used(env: Env, trained: Any) -> None:
 
 def test_shadow_failure_isolated(env: Env, caplog: pytest.LogCaptureFixture) -> None:
     svc = env.service(models=_StubProvider(env.models, shadow=_Forced("shadow-bad", 50, fail=True)))
-    with caplog.at_level(logging.WARNING):
-        r = svc.score(_txn("t1"), "c")
+    with caplog.at_level(logging.DEBUG):
+        r = svc.score(_txn("t1", amount="4321.97"), "c")
     assert r.shadow_model_version is None and r.shadow_score is None
     assert r.model_version == env.version
     assert _counts(env.admin) == (1, 1, 1)
     assert any("shadow" in rec.getMessage() for rec in caplog.records)
+    _assert_logs_clean(caplog.records, "4321.97")
 
 
-def test_profile_update_failure_still_returns(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_profile_update_failure_still_returns(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Review focus 4: a failed profile update is swallowed and left for reconcile."""
 
     def boom(*a: Any, **k: Any) -> Any:
         raise ProfileUnavailable("redis gone")
 
-    with monkeypatch.context() as m:
+    with monkeypatch.context() as m, caplog.at_level(logging.DEBUG):
         m.setattr(env.store, "update", boom)
-        r = env.svc.score(_txn("t1"), "c")
+        r = env.svc.score(_txn("t1", amount="4321.97"), "c")
+    assert any("profile update failed" in rec.getMessage() for rec in caplog.records)
+    _assert_logs_clean(caplog.records, "4321.97")
     assert r.transaction_id == "t1"
     assert _counts(env.admin) == (1, 1, 1)
     assert not _applied(env.admin, "t1")
@@ -551,6 +593,19 @@ def test_redis_down_falls_back_to_db_with_same_score(env: Env) -> None:
     assert env.store.get("S1") is not None and _n_prior(env) == 12
 
 
+def test_profile_update_on_missing_key_replays_db_history(env: Env, redis_client: Any) -> None:
+    """The update's cache-miss loader is the service's own DB replay, so even a store built
+    without an engine can never turn a known sender into a near-empty profile."""
+    ts = _seed(env, "S1", 3, T0 - timedelta(hours=3))
+    bare = RedisProfileStore(redis_client, env.settings)  # no engine bound
+    redis_client.delete("profile:v1:S1")
+    bare.clear_ready()  # load_profile takes the DB path and does not write back
+    env.service(store=bare).score(_txn("t4", ts=ts), "c")
+    p = bare.get("S1")
+    assert p is not None and p.n_prior == 4
+    assert _applied(env.admin, "t4")
+
+
 def test_profile_unavailable_propagates(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     """Acceptance 11: Redis down and the DB fallback times out -> ProfileUnavailable, fast."""
     real = store_mod.iter_events
@@ -562,11 +617,43 @@ def test_profile_unavailable_propagates(env: Env, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(store_mod, "iter_events", slow)
     strict = env.settings.model_copy(update={"profile_db_fallback_timeout_ms": 30})
     dead = env.service(store=_dead_store(strict, env.engine), settings=strict)
+    with env.engine.connect() as c:  # time the request, not opening the first connection
+        c.execute(text("SELECT 1"))
     t0 = time.perf_counter()
     with pytest.raises(ProfileUnavailable):
         dead.score(_txn("t1"), "c")
-    assert time.perf_counter() - t0 < 0.9
+    assert time.perf_counter() - t0 < 0.3
     assert _counts(env.admin) == (0, 0, 0)
+
+
+def test_one_config_snapshot_per_request(env: Env, trained: Any) -> None:
+    """A publish landing mid-request never mixes configs: the model, thresholds, rules and
+    model_can_block all come from the snapshot the request read first."""
+    v2 = _register(env.admin, env.settings, trained)
+    before = env.config.current()
+
+    def publish_v2() -> None:
+        env.publish(
+            active_model_version=v2, flag_threshold=1, block_threshold=2, model_can_block=True
+        )
+
+    svc = ScoringService(
+        env.engine,
+        env.store,
+        env.models,
+        _PublishOnFirstRead(env.config, publish_v2),  # type: ignore[arg-type]
+        env.settings,
+        now=lambda: env.clock[0],
+    )
+    r = svc.score(_txn("t1"), "c")
+    assert env.models.active().version == v2  # the publish really landed mid-request
+    a = _audit(env.admin, "t1")
+    assert r.model_version == a["model_version"] == before.active_model_version == env.version
+    assert a["config_version"] == before.config_version
+    assert a["thresholds"] == {"flag": FLAG, "block": BLOCK}
+    assert a["model_can_block"] is False
+    assert r.rules_version == a["rules_version"] == before.rules_version
+    assert decide(r.score, FLAG, BLOCK, False, []) == (r.decision, r.decision_source)
 
 
 def test_model_unavailable_propagates(env: Env) -> None:
@@ -599,6 +686,27 @@ def test_rejects_foreign_currency_and_out_of_window_timestamp(env: Env) -> None:
     env.svc.score(_txn("lo", ts=T0 - timedelta(hours=s.max_past_age_hours)), "c")
     env.svc.score(_txn("hi", ts=T0 + timedelta(seconds=s.max_future_skew_seconds)), "c")
     assert _counts(env.admin) == (2, 2, 2)
+
+
+def test_rejects_bad_amounts_up_front_with_other_field_errors(env: Env) -> None:
+    """Amount precision/range is a field error (not a repo AmountOutOfRangeError), and every
+    field error of a NEW transaction, the arrival window included, is reported at once."""
+    bad = ["1.234", "12345678901234567.00", "-5", "0", "NaN", "Infinity"]
+    for i, amount in enumerate(bad):
+        with pytest.raises(InvalidTransaction) as ei:
+            env.svc.score(_txn(f"a{i}", amount=amount), "c")
+        assert set(ei.value.field_errors) == {"amount"}, (amount, ei.value.field_errors)
+    with pytest.raises(InvalidTransaction) as ei:
+        env.svc.score(replace(_txn("float"), amount=100.0), "c")  # type: ignore[arg-type]
+    assert set(ei.value.field_errors) == {"amount"}
+    old = T0 - timedelta(hours=env.settings.max_past_age_hours + 1)
+    with pytest.raises(InvalidTransaction) as ei:
+        env.svc.score(_txn("z", amount="1.234", currency="USD", ts=old), "c")
+    assert set(ei.value.field_errors) == {"amount", "currency", "timestamp"}
+    assert _counts(env.admin) == (0, 0, 0)
+    for tid, amount in (("max", "9999999999999999.99"), ("min", "0.01"), ("tz", "1.230")):
+        env.svc.score(_txn(tid, amount=amount), "c")
+    assert _counts(env.admin) == (3, 3, 3)
 
 
 def test_replay_after_window_returns_stored_result(env: Env) -> None:
@@ -669,8 +777,14 @@ def test_audit_reconstructs_decision(env: Env) -> None:
         assert a["request"]["transaction_id"] == tid
 
 
+LATENCY_BUDGET_MS = float(os.environ.get("FRAUD_LATENCY_BUDGET_MS", "50"))
+
+
 def test_latency_micro_benchmark(env: Env) -> None:
-    """Review M6: in-process pipeline latency against testcontainers (NFR-1 budget p95 50 ms)."""
+    """Review M6: in-process pipeline latency against testcontainers.
+
+    The p95 budget is FRAUD_LATENCY_BUDGET_MS (default 50 = NFR-1). CI sets 150 because shared
+    runners are noisy; the assertion still catches gross regressions there."""
     senders = [f"L{i}" for i in range(10)]
     ts = T0 - timedelta(hours=20)
     for s in senders:  # warm caches, pools and the model
@@ -686,4 +800,4 @@ def test_latency_micro_benchmark(env: Env) -> None:
         wall.append((time.perf_counter() - t0) * 1000)
     q = statistics.quantiles(wall, n=100)
     print(f"pipeline latency ms: p50={q[49]:.1f} p95={q[94]:.1f} p99={q[98]:.1f}")
-    assert q[94] < 50.0
+    assert q[94] < LATENCY_BUDGET_MS

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 
 import lightgbm as lgb
@@ -230,6 +231,25 @@ def test_bad_active_fails_closed_keeps_old_and_negative_caches(
     clock[0] = 2000.0
     assert p.active() is good
     assert calls == [v2, v2]  # served from cache, no disk read
+
+
+def test_active_for_and_shadow_for_use_the_given_snapshot(reg: Engine, settings: Settings) -> None:
+    v1, _ = _register(reg, settings)
+    v2, _ = _register(reg, settings)
+    clock = [0.0]
+    store = ConfigStore(reg, settings, clock=lambda: clock[0])
+    old = store.publish({"active_model_version": v1, "shadow_model_version": v2}, "a", "r")
+    p = ModelProvider(store, settings)
+    store.publish({"active_model_version": v2, "shadow_model_version": None}, "a", "r")
+    clock[0] = 100.0
+    assert p.active().version == v2 and p.shadow() is None
+    assert p.active_for(old).version == v1  # the given snapshot wins over the current config
+    sh = p.shadow_for(old)
+    assert sh is not None and sh.version == v2
+    assert p.active().version == v2  # current config still served
+    with pytest.raises(ModelUnavailable):
+        p.active_for(replace(old, active_model_version=None))
+    assert p.shadow_for(replace(old, shadow_model_version="no-such-model")) is None
 
 
 def test_shadow_never_raises_on_config_failure(reg: Engine, settings: Settings) -> None:
