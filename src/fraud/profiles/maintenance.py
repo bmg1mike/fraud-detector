@@ -110,11 +110,17 @@ def _apply(
     engine: Engine, store: RedisProfileStore, settings: Settings, txn: Transaction, blocked: bool
 ) -> None:
     """Idempotent apply; a missing key is rebuilt from the sender's FULL history (the txn itself
-    is then a no-op while it is within the 48h ``recent`` window)."""
+    is excluded from the replay and then applied once, so any age is safe; its own outcome event
+    is not replayed)."""
     store.update(
         txn.sender_account_id,
         lambda p: p.apply_attempt(txn, blocked, settings),
         loader=lambda: replay_sender_from_db(
-            engine, txn.sender_account_id, settings, until=None, timeout_ms=10_000
+            engine,
+            txn.sender_account_id,
+            settings,
+            until=None,
+            timeout_ms=10_000,
+            exclude_txn=txn.transaction_id,
         ),
     )

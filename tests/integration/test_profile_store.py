@@ -233,3 +233,20 @@ def test_update_on_evicted_key_loads_history_from_db(
     assert p.n_prior == 3
     stored = st.get("S1")
     assert stored is not None and stored.n_prior == 3
+
+
+def test_update_on_evicted_key_old_txn_no_double_count(
+    redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
+) -> None:
+    for i, d in enumerate((0, 5, 10)):
+        _insert(conn, make_txn, f"t{i}", T0 + timedelta(days=d))
+    conn.commit()
+    st = RedisProfileStore(redis_client, settings, pg_engine)
+    st.set_ready()
+    old = make_txn(transaction_id="t0", sender_account_id="S1", timestamp=T0)
+    p = st.update("S1", lambda p: p.apply_attempt(old, False, settings), exclude_txn="t0")
+    assert p.n_prior == 3
+    from fraud.profiles.store import replay_sender_from_db
+
+    want = replay_sender_from_db(pg_engine, "S1", settings, until=None)
+    assert p.to_json() == want.to_json()

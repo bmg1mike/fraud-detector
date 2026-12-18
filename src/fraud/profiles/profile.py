@@ -191,7 +191,7 @@ class SenderProfile:
                 "last_ts": iso(self.last_ts),
                 "n_prior": self.n_prior,
                 "recent": [[t.isoformat(), str(a), r, i] for t, a, r, i in self.recent],
-                "daily": self.daily,
+                "daily": {d: dict(sorted(v.items())) for d, v in sorted(self.daily.items())},
                 "hour_hist": self.hour_hist,
                 "dow_hist": self.dow_hist,
                 "receivers": self.receivers,

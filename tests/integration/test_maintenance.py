@@ -189,6 +189,8 @@ def test_reconcile_failure_does_not_starve_rest(
     st = RedisProfileStore(redis_client, settings)
     rep = reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0)
     assert (rep.applied, rep.failed) == (2, 1)
+    p = st.get("S1")
+    assert p is not None and p.n_prior == 3  # u1 is in the DB history; u2/u3 applied once each
     left = list(
         conn.execute(
             text("SELECT transaction_id FROM transactions WHERE NOT profile_applied")
@@ -196,3 +198,20 @@ def test_reconcile_failure_does_not_starve_rest(
     )
     conn.rollback()
     assert left == ["u1"]
+
+
+def test_reconcile_old_txn_after_eviction_no_double_count(
+    redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
+) -> None:
+    for tid, d in (("t1", 0), ("t2", 5), ("t3", 10)):
+        t = make_txn(transaction_id=tid, sender_account_id="S1", timestamp=T0 + timedelta(days=d))
+        assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    conn.execute(text("UPDATE transactions SET profile_applied=true WHERE transaction_id<>'t1'"))
+    conn.commit()
+    st = RedisProfileStore(redis_client, settings)
+    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0).applied == 1
+    got = st.get("S1")
+    assert got is not None and got.n_prior == 3
+    rebuild_profiles(pg_engine, st, settings, T0 + timedelta(days=60))
+    want = st.get("S1")
+    assert want is not None and got.to_json() == want.to_json()

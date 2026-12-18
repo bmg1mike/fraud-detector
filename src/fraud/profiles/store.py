@@ -20,6 +20,7 @@ from sqlalchemy import Engine, text
 
 from fraud.config import Settings
 from fraud.db.repo import iter_events
+from fraud.profiles.events import LabelEvent
 from fraud.profiles.profile import SenderProfile
 from fraud.profiles.replay import replay
 
@@ -109,17 +110,21 @@ class RedisProfileStore:
         sender: str,
         mutate: Callable[[SenderProfile], None],
         loader: Callable[[], SenderProfile] | None = None,
+        exclude_txn: str | None = None,
     ) -> SenderProfile:
         """Compare-and-set (WATCH/MULTI), up to CAS_RETRIES attempts. ``mutate`` must be
         idempotent per
         transaction_id (``apply_attempt`` is), so re-applying after a lost race is safe. A missing
         key starts from ``loader()`` if given, else (store bound to an engine) a full-history DB
-        replay, else an empty profile. Raises ProfileUnavailable when attempts are exhausted."""
+        replay (excluding ``exclude_txn``, which ``mutate`` then applies), else an empty
+        profile. Raises ProfileUnavailable when attempts are exhausted."""
         if loader is None and self._engine is not None:
             engine, cfg = self._engine, self._settings
 
             def loader() -> SenderProfile:
-                return replay_sender_from_db(engine, sender, cfg, until=None)
+                return replay_sender_from_db(
+                    engine, sender, cfg, until=None, exclude_txn=exclude_txn
+                )
 
         key = profile_key(sender)
         try:
@@ -168,12 +173,23 @@ def replay_sender_from_db(
     settings: Settings,
     until: datetime | None,
     timeout_ms: int | None = None,
+    exclude_txn: str | None = None,
 ) -> SenderProfile:
-    """Replay ALL of the sender's history (events before ``until``) from Postgres."""
+    """Replay ALL of the sender's history (events before ``until``) from Postgres.
+
+    ``exclude_txn`` drops that transaction's attempt and outcome events (not fraud labels, which
+    are per sender), so the caller can then apply it exactly once, whatever its age."""
     ms = settings.profile_db_fallback_timeout_ms if timeout_ms is None else timeout_ms
     with engine.begin() as conn:
         conn.execute(text(f"SET LOCAL statement_timeout = {int(ms)}"))
-        profiles = replay(iter_events(conn, sender_account_id=sender, until=until), settings)
+        events = iter_events(conn, sender_account_id=sender, until=until)
+        if exclude_txn is not None:
+            events = (
+                e
+                for e in events
+                if isinstance(e, LabelEvent) or e.txn.transaction_id != exclude_txn
+            )
+        profiles = replay(events, settings)
     return profiles.get(sender) or SenderProfile.empty(sender)
 
 
