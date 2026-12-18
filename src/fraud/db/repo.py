@@ -5,16 +5,18 @@ transaction. `transactions` is partitioned by timestamp, so lookups by transacti
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection, and_, insert, select, text, update
+from sqlalchemy import Connection, and_, false, insert, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from fraud.audit import AuditRecord, content_hash
+from fraud.audit import AuditRecord, canonical_json
 from fraud.db.tables import (
     audit_log,
     fraud_labels,
@@ -296,12 +298,16 @@ def set_outcome(
 
 
 def insert_audit(conn: Connection, record: AuditRecord) -> None:
+    """Append an audit row. The stored JSONB is parsed from the exact canonical text that was
+    hashed, so re-hashing the stored payload reproduces content_hash (Decimals/datetimes are
+    stored as their canonical strings; NaN/Infinity are rejected with ValueError)."""
+    text_ = canonical_json(record.payload)
     conn.execute(
         insert(audit_log).values(
             kind=record.kind,
             entity_id=record.entity_id,
-            payload=record.payload,
-            content_hash=content_hash(record.payload),
+            payload=json.loads(text_),
+            content_hash=hashlib.sha256(text_.encode()).hexdigest(),
         )
     )
 
@@ -349,25 +355,27 @@ def iter_events(
     each event's own time. Events carry no time zone assumptions: naive datetimes are read as UTC.
     """
     params = {"sender": sender_account_id, "since": since, "until": until}
-    result = conn.execution_options(stream_results=True, yield_per=1000).execute(
-        text(_EVENTS_SQL).bindparams(**params)
-    )
-    for r in result:
-        if r.kind_order == 0:
-            yield AttemptEvent(txn=_txn_from_row(r), blocked=r.blocked)
-        elif r.kind_order == 1:
-            yield OutcomeEvent(
-                txn=_txn_from_row(r),
-                outcome=Outcome(r.outcome),
-                at=_utc(r.event_time),
-                counted_as_spend=not r.blocked,
-            )
-        else:
-            yield LabelEvent(
-                sender_account_id=r.sender_account_id,
-                label=Label(r.label),
-                at=_utc(r.event_time),
-            )
+    stmt = text(_EVENTS_SQL).bindparams(**params)
+    result = conn.execute(stmt, execution_options={"stream_results": True, "yield_per": 1000})
+    try:
+        for r in result:
+            if r.kind_order == 0:
+                yield AttemptEvent(txn=_txn_from_row(r), blocked=r.blocked)
+            elif r.kind_order == 1:
+                yield OutcomeEvent(
+                    txn=_txn_from_row(r),
+                    outcome=Outcome(r.outcome),
+                    at=_utc(r.event_time),
+                    counted_as_spend=not r.blocked,
+                )
+            else:
+                yield LabelEvent(
+                    sender_account_id=r.sender_account_id,
+                    label=Label(r.label),
+                    at=_utc(r.event_time),
+                )
+    finally:
+        result.close()
 
 
 def list_unapplied(conn: Connection, older_than: datetime) -> list[str]:
@@ -376,7 +384,7 @@ def list_unapplied(conn: Connection, older_than: datetime) -> list[str]:
     rows = conn.execute(
         select(transactions.c.transaction_id)
         .where(
-            transactions.c.profile_applied.is_(False),
+            transactions.c.profile_applied == false(),
             transactions.c.received_at < older_than,
         )
         .order_by(transactions.c.received_at, transactions.c.transaction_id)

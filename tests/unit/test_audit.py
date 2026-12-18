@@ -67,3 +67,11 @@ def test_scoring_audit_payload_contents(make_txn: object) -> None:
     assert p["caller_id"] == "c1"
     assert content_hash(p) == content_hash(p)
     assert Decimal(p["request"]["amount"]) == Decimal("100")
+
+
+def test_content_hash_rejects_non_finite() -> None:
+    import pytest
+
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            content_hash({"x": bad})

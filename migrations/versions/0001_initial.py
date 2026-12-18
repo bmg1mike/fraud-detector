@@ -19,8 +19,6 @@ down_revision = None
 branch_labels = None
 depends_on = None
 
-DEFAULT_APP_PASSWORD = "fraud_app_dev_password"  # only used if FRAUD_APP_DB_PASSWORD is unset
-
 TABLES = """
 CREATE TABLE transaction_ids (
     transaction_id text PRIMARY KEY,
@@ -126,7 +124,6 @@ CREATE TABLE api_callers (
 
 # Least privilege for the service role. audit_log: INSERT + SELECT only (append-only).
 GRANTS = """
-GRANT CONNECT ON DATABASE {db} TO fraud_app;
 GRANT USAGE ON SCHEMA public TO fraud_app;
 GRANT SELECT, INSERT ON audit_log, fraud_labels, transaction_ids, runtime_config_versions
     TO fraud_app;
@@ -138,10 +135,18 @@ GRANT USAGE ON SEQUENCE audit_log_id_seq, fraud_labels_id_seq,
 
 CREATE_ROLE = """
 DO $$
+DECLARE
+    pw text := current_setting('fraud.app_password', true);
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'fraud_app') THEN
-        EXECUTE format('CREATE ROLE fraud_app LOGIN PASSWORD %L',
-                       current_setting('fraud.app_password'));
+        IF pw <> '' THEN
+            EXECUTE format('CREATE ROLE fraud_app LOGIN PASSWORD %L', pw);
+        ELSE
+            CREATE ROLE fraud_app NOLOGIN;
+            RAISE NOTICE 'FRAUD_APP_DB_PASSWORD unset: role fraud_app created NOLOGIN';
+        END IF;
+    ELSIF pw <> '' THEN
+        EXECUTE format('ALTER ROLE fraud_app LOGIN PASSWORD %L', pw);
     END IF;
 END
 $$;
@@ -150,14 +155,23 @@ $$;
 
 def upgrade() -> None:
     conn = op.get_bind()
-    password = os.environ.get("FRAUD_APP_DB_PASSWORD") or DEFAULT_APP_PASSWORD
+    # Unset -> role is created NOLOGIN (no default credential); set -> LOGIN with that password
+    # (also applied to an already existing role).
+    password = os.environ.get("FRAUD_APP_DB_PASSWORD") or ""
+    if not password:
+        print("WARNING: FRAUD_APP_DB_PASSWORD unset; fraud_app cannot log in until it is set")
     conn.execute(text("SELECT set_config('fraud.app_password', :p, true)"), {"p": password})
     conn.execute(text(CREATE_ROLE))
     conn.exec_driver_sql(TABLES)  # no parameters -> multi-statement simple query
     now = datetime.now(UTC).date()
     ensure_partitions(conn, now, 3)  # current month + next 3
-    db = conn.exec_driver_sql("select current_database()").scalar_one()
-    conn.exec_driver_sql(GRANTS.format(db=f'"{db}"'))
+    conn.execute(
+        text(
+            "DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO fraud_app', "
+            "current_database()); END $$"
+        )
+    )
+    conn.exec_driver_sql(GRANTS)
 
 
 def downgrade() -> None:

@@ -55,8 +55,6 @@ APP_ROLE_PASSWORD = "fraud_app_test_pw"
 @pytest.fixture(scope="session")
 def pg_engine() -> Iterator[Any]:
     """Real Postgres 16 (testcontainers), migrated to head; superuser engine. Session scope."""
-    import os
-
     from alembic import command
     from alembic.config import Config
     from sqlalchemy import create_engine
@@ -66,11 +64,15 @@ def pg_engine() -> Iterator[Any]:
 
     with PostgresContainer("postgres:16", driver="psycopg") as pg:
         url = pg.get_connection_url()
-        os.environ["FRAUD_APP_DB_PASSWORD"] = APP_ROLE_PASSWORD
+        mp = pytest.MonkeyPatch()
+        mp.setenv("FRAUD_APP_DB_PASSWORD", APP_ROLE_PASSWORD)
         cfg = Config(str(REPO_ROOT / "alembic.ini"))
         cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
         cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
-        command.upgrade(cfg, "head")
+        try:
+            command.upgrade(cfg, "head")
+        finally:
+            mp.undo()  # restore the original environment
         engine = create_engine(url)
         # Tests use fixed 2026-2027 dates: create partitions BEFORE inserting rows.
         with engine.begin() as c:

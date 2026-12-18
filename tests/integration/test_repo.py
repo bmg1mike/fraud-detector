@@ -263,3 +263,43 @@ def test_tables_module_matches_schema(conn: Connection) -> None:
             .all()
         )
         assert cols == {c.name for c in table.columns}, table.name
+
+
+def test_stored_audit_payload_rehashes_to_content_hash(conn: Connection) -> None:
+    payload = {"d": Decimal("100.10"), "f": 0.1, "n": {"z": [1, 2.5, None], "t": T0}, "a": "é"}
+    repo.insert_audit(conn, AuditRecord("k", "e", payload))
+    row = conn.execute(text("select payload, content_hash from audit_log")).one()
+    assert content_hash(row.payload) == row.content_hash == content_hash(payload)
+    with pytest.raises(ValueError):
+        repo.insert_audit(conn, AuditRecord("k", "e", {"x": float("nan")}))
+
+
+def test_iter_events_does_not_mutate_connection_options(conn: Connection, make_txn: Any) -> None:
+    t = make_txn()
+    repo.insert_scored(conn, t, payload_hash(t), "c", _result(), _audit())
+    before = dict(conn.get_execution_options())
+    assert len(list(repo.iter_events(conn))) == 1
+    assert dict(conn.get_execution_options()) == before
+    gen = repo.iter_events(conn)
+    next(gen)
+    gen.close()  # closing early releases the cursor; connection still usable
+    assert conn.execute(text("select 1")).scalar_one() == 1
+
+
+def test_unapplied_index_predicate_and_usable(conn: Connection) -> None:
+    d = conn.execute(
+        text("select indexdef from pg_indexes where indexname='ix_transactions_unapplied'")
+    ).scalar_one()
+    assert "WHERE (profile_applied = false)" in d
+    conn.execute(text("SET LOCAL enable_seqscan = off"))
+    plan = "\n".join(
+        conn.execute(
+            text(
+                "EXPLAIN SELECT transaction_id FROM transactions "
+                "WHERE profile_applied = false AND received_at < now()"
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert "Index" in plan and "Seq Scan" not in plan.replace("transactions_default", "")

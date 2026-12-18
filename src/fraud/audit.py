@@ -32,10 +32,16 @@ def _default(o: Any) -> Any:
     raise TypeError(f"not JSON serialisable: {type(o).__name__}")
 
 
+def canonical_json(payload: dict[str, Any]) -> str:
+    """Canonical JSON text (sorted keys, compact). Raises ValueError on NaN/Infinity."""
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=_default, allow_nan=False
+    )
+
+
 def content_hash(payload: dict[str, Any]) -> str:
-    """sha256 of canonical JSON (sorted keys, compact separators)."""
-    canon = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=_default)
-    return hashlib.sha256(canon.encode()).hexdigest()
+    """sha256 of the canonical JSON text."""
+    return hashlib.sha256(canonical_json(payload).encode()).hexdigest()
 
 
 def _iso(dt: datetime) -> str:
