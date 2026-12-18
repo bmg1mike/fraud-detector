@@ -18,6 +18,12 @@ from fraud.profiles.store import ProfileUnavailable, RedisProfileStore, load_pro
 T0 = datetime(2026, 3, 10, 12, 0, tzinfo=UTC)
 
 
+def _roomy(settings: Settings) -> Settings:
+    """For tests NOT about the DB fallback timeout: the 30 ms production budget is too tight
+    for a loaded CI container and made them flaky (final review I8)."""
+    return settings.model_copy(update={"profile_db_fallback_timeout_ms": 5000})
+
+
 def _insert(conn: Connection, make_txn: Any, tid: str, ts: datetime, sender: str = "S1") -> None:
     t = make_txn(transaction_id=tid, sender_account_id=sender, timestamp=ts)
     assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
@@ -79,6 +85,7 @@ def test_ready_hit_returns_stored(
 def test_not_ready_uses_db_fallback(
     redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
+    settings = _roomy(settings)
     for i in range(3):
         _insert(conn, make_txn, f"t{i}", T0 - timedelta(days=60 - i))  # older than 31 days
     conn.commit()
@@ -90,6 +97,7 @@ def test_not_ready_uses_db_fallback(
 def test_redis_down_uses_db_fallback(
     settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
+    settings = _roomy(settings)
     for i in range(3):
         _insert(conn, make_txn, f"t{i}", T0 - timedelta(hours=i + 1))
     conn.commit()
@@ -163,6 +171,7 @@ def test_fallback_timeout_raises_profile_unavailable(
 def test_cache_miss_loads_from_db_with_fraud_label(
     redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
+    settings = _roomy(settings)
     _insert(conn, make_txn, "t0", T0 - timedelta(days=90))
     repo.insert_label(conn, "t0", Label.FRAUD, "ops", T0 - timedelta(days=80), None)
     conn.commit()
@@ -223,6 +232,7 @@ def test_ready_cache_miss_db_timeout_queries_db_once(
 def test_update_on_evicted_key_loads_history_from_db(
     redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
+    settings = _roomy(settings)
     _insert(conn, make_txn, "t0", T0 - timedelta(hours=3))
     _insert(conn, make_txn, "t1", T0 - timedelta(hours=2))
     conn.commit()
@@ -238,6 +248,7 @@ def test_update_on_evicted_key_loads_history_from_db(
 def test_update_on_evicted_key_old_txn_no_double_count(
     redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
+    settings = _roomy(settings)
     for i, d in enumerate((0, 5, 10)):
         _insert(conn, make_txn, f"t{i}", T0 + timedelta(days=d))
     conn.commit()
