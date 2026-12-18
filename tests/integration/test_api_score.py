@@ -12,7 +12,6 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-import test_pipeline
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from test_pipeline import T0, Env, _txn
@@ -26,8 +25,6 @@ from fraud.pipeline import ScoringService
 from fraud.profiles.store import ProfileUnavailable
 from fraud.runtime_config import ConfigStore
 
-env = test_pipeline.env  # fixtures reused from the Task 14 tests
-trained = test_pipeline.trained
 TS = T0.isoformat()
 
 
@@ -387,3 +384,102 @@ def test_asgi_is_lazy_attribute() -> None:
         [sys.executable, "-I", "-c", code], capture_output=True, text=True, check=False
     )
     assert r.returncode == 0, r.stderr
+
+
+# ---------------------------------------------------------------- fix round 1
+
+
+def test_typed_imported_conflict() -> None:
+    from fraud.pipeline import IdempotencyConflict, TransactionImported
+
+    assert issubclass(TransactionImported, IdempotencyConflict)
+
+
+def test_unknown_route_uses_envelope(client: TestClient) -> None:
+    r = client.get("/nope")
+    assert r.status_code == 404
+    j = r.json()
+    assert set(j) == {"request_id", "error"} and set(j["error"]) == {"code", "message", "details"}
+    assert j["error"]["code"] == "not_found" and j["request_id"] == r.headers["X-Request-ID"]
+
+
+def test_405_has_allow_and_envelope(client: TestClient) -> None:
+    r = client.get("/v1/transactions/score")
+    assert r.status_code == 405
+    assert "POST" in r.headers["Allow"]
+    j = r.json()
+    assert j["error"]["code"] == "method_not_allowed"
+    assert set(j) == {"request_id", "error"}
+
+
+def test_request_validation_error_handler_envelope(env: Env) -> None:
+    app = create_app(services=services(env))
+
+    @app.get("/probe")
+    def probe(n: int) -> int:
+        return n
+
+    with TestClient(app) as c:
+        r = c.get("/probe", params={"n": "secret-value"})
+    assert r.status_code == 400
+    j = r.json()
+    assert j["error"]["code"] == "invalid_request"
+    assert [d["field"] for d in j["error"]["details"]] == ["query.n"]
+    assert "secret-value" not in r.text
+
+
+def test_overload_returns_fast_503(env: Env) -> None:
+    import threading
+    import time
+
+    started, release = threading.Event(), threading.Event()
+
+    class Blocker:
+        def score(self, txn: Any, caller_id: str) -> Any:
+            started.set()
+            release.wait(10)
+            return env.svc.score(txn, caller_id)
+
+    s = env.settings.model_copy(
+        update={"db_pool_size": 1, "db_max_overflow": 0, "db_pool_timeout_seconds": 0.3}
+    )
+    sv = replace(services(env, Blocker()), settings=s)
+    with TestClient(create_app(services=sv)) as c:
+        first: list[Any] = []
+        t = threading.Thread(target=lambda: first.append(post(c, body(transaction_id="ov-1"))))
+        t.start()
+        assert started.wait(5)
+        t0 = time.perf_counter()
+        r = post(c, body(transaction_id="ov-2"))
+        elapsed = time.perf_counter() - t0
+        release.set()
+        t.join(10)
+    assert r.status_code == 503 and r.headers["Retry-After"]
+    assert r.json()["error"]["code"] == "overloaded"
+    assert elapsed < 2
+    assert first[0].status_code == 200
+
+
+def test_uvicorn_error_log_loses_exception_text(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    with TestClient(
+        create_app(services=services(env, _Raises(RuntimeError("secret 4242")))),
+        raise_server_exceptions=False,
+    ) as c:
+        assert post(c, body()).status_code == 500
+        try:
+            raise RuntimeError("secret-param 4242")
+        except RuntimeError:
+            logging.getLogger("uvicorn.error").error("Exception in ASGI application", exc_info=True)
+    assert "secret" not in caplog.text and "4242" not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_access_log_uses_route_template_and_escapes_paths(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    post(client, body())
+    client.get("/evil%0d%0aFORGED%20line")
+    paths = [x.path for x in caplog.records if x.name == "fraud.access"]  # type: ignore[attr-defined]
+    assert paths[0] == "/v1/transactions/score"
+    assert "\r" not in paths[1] and "\n" not in paths[1]

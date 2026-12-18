@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Annotated
 
+import anyio
+from anyio import to_thread
 from fastapi import APIRouter, Depends, Request
 from pydantic import ValidationError
 
 from fraud.api.deps import Services, authenticate, get_services
-from fraud.api.errors import ApiError, field_errors_from_validation
+from fraud.api.errors import RETRY_AFTER_SECONDS, ApiError, field_errors_from_validation
 from fraud.api.schemas import ErrorBody, ScoreRequest, ScoreResponse
 
 router = APIRouter()
@@ -64,8 +66,23 @@ async def score_transaction(
         raise ApiError(
             400, "invalid_request", "Invalid request.", field_errors_from_validation(e)
         ) from None
-    # The pipeline is synchronous (DB, Redis): run it in the threadpool, not the event loop.
-    from starlette.concurrency import run_in_threadpool
-
-    result = await run_in_threadpool(services.scoring.score, parsed.to_transaction(), caller_id)
+    # The pipeline is synchronous (DB, Redis): run it in a worker thread. Concurrency is bounded
+    # by the DB pool size; a request that cannot get a slot in time is shed with a fast 503.
+    limiter: anyio.CapacityLimiter = request.app.state.score_limiter
+    try:
+        with anyio.fail_after(services.settings.db_pool_timeout_seconds):
+            await limiter.acquire()
+    except TimeoutError:
+        raise ApiError(
+            503,
+            "overloaded",
+            "Too many scoring requests in flight; retry shortly.",
+            headers={"Retry-After": RETRY_AFTER_SECONDS},
+        ) from None
+    try:
+        result = await to_thread.run_sync(
+            services.scoring.score, parsed.to_transaction(), caller_id
+        )
+    finally:
+        limiter.release()
     return ScoreResponse.from_result(result, request.state.request_id)

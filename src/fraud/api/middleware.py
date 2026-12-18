@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any
 
@@ -31,6 +32,37 @@ def install_log_context() -> None:
 
     logging.setLogRecordFactory(factory)
     _factory_installed = True
+
+
+class _StripExceptionText(logging.Filter):
+    """uvicorn logs unhandled exceptions with a full traceback, whose message can echo bound
+    parameters or hosts. Replace it with the exception TYPE name only."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info:
+            etype = record.exc_info[0]
+            record.msg = f"{record.getMessage()} [{etype.__name__ if etype else 'error'}]"
+            record.args = None
+            record.exc_info = None
+            record.exc_text = None
+        record.stack_info = None
+        return True
+
+
+def install_uvicorn_log_filter() -> None:
+    """Idempotent; installed at app startup on ``uvicorn.error``."""
+    lg = logging.getLogger("uvicorn.error")
+    if not any(isinstance(f, _StripExceptionText) for f in lg.filters):
+        lg.addFilter(_StripExceptionText())
+
+
+def _log_path(scope: Scope) -> str:
+    """Route template when matched (no ids, no attacker text); else an escaped, bounded path."""
+    route = scope.get("route")
+    template = getattr(route, "path", None)
+    if isinstance(template, str):
+        return template
+    return re.sub(r"[^\x21-\x7e]", lambda m: f"\\x{ord(m.group()):02x}", scope["path"])[:200]
 
 
 class RequestContextMiddleware:
@@ -62,7 +94,7 @@ class RequestContextMiddleware:
                 "request",
                 extra={
                     "method": scope["method"],
-                    "path": scope["path"],
+                    "path": _log_path(scope),
                     "status": status,
                     "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
                 },

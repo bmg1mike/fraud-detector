@@ -11,13 +11,18 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+import anyio
 import redis
 from fastapi import FastAPI
 from sqlalchemy import Engine
 
 from fraud.api.deps import Services, build_services
 from fraud.api.errors import install_error_handlers
-from fraud.api.middleware import RequestContextMiddleware, install_log_context
+from fraud.api.middleware import (
+    RequestContextMiddleware,
+    install_log_context,
+    install_uvicorn_log_filter,
+)
 from fraud.api.routes_score import router as score_router
 from fraud.config import Settings
 from fraud.model.scorer import ModelUnavailable
@@ -56,12 +61,17 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         install_log_context()
+        install_uvicorn_log_filter()
         svc = services or build_services(
             settings or Settings(),
             engine=engine,
             redis_client=redis,
         )
         app.state.services = svc
+        # score concurrency never exceeds what the DB pool can serve
+        app.state.score_limiter = anyio.CapacityLimiter(
+            svc.settings.db_pool_size + svc.settings.db_max_overflow
+        )
         _startup(svc)
         try:
             yield

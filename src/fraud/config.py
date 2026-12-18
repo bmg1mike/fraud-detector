@@ -27,6 +27,9 @@ class Settings(BaseSettings):
 
     max_model_reasons: int = 3
     max_request_bytes: int = 16_384
+    db_pool_size: int = 10
+    db_max_overflow: int = 10
+    db_pool_timeout_seconds: float = 2.0
     config_refresh_seconds: int = 5
 
     max_future_skew_seconds: int = 300

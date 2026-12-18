@@ -54,6 +54,10 @@ class IdempotencyConflict(Exception):
     """The transaction_id is already stored with a different payload (or was imported unscored)."""
 
 
+class TransactionImported(IdempotencyConflict):
+    """The transaction_id exists as a bulk-imported row that was never scored."""
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -249,7 +253,7 @@ class ScoringService:
                 f"transaction_id {transaction_id} was already used with a different payload"
             )
         if stored.result is None:
-            raise IdempotencyConflict(
+            raise TransactionImported(
                 f"transaction_id {transaction_id} was imported without scoring"
             )
         return stored.result
@@ -303,4 +307,4 @@ class ScoringService:
             )
 
 
-__all__ = ["IdempotencyConflict", "InvalidTransaction", "ScoringService"]
+__all__ = ["IdempotencyConflict", "InvalidTransaction", "ScoringService", "TransactionImported"]

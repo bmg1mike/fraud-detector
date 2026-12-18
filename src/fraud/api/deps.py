@@ -46,7 +46,14 @@ def build_services(
     """
     owned: list[Callable[[], None]] = []
     if engine is None:
-        engine = create_engine(settings.database_url, hide_parameters=True, pool_pre_ping=True)
+        engine = create_engine(
+            settings.database_url,
+            hide_parameters=True,
+            pool_pre_ping=True,
+            pool_size=settings.db_pool_size,
+            max_overflow=settings.db_max_overflow,
+            pool_timeout=settings.db_pool_timeout_seconds,
+        )
         owned.append(engine.dispose)
     if redis_client is None:
         redis_client = make_redis(settings.redis_url, settings)

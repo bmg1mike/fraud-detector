@@ -13,14 +13,16 @@ from contextvars import ContextVar
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, TimeoutError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from fraud.api.schemas import ErrorBody, ErrorDetail, FieldError
 from fraud.db.repo import AmountOutOfRangeError
 from fraud.model.scorer import ModelUnavailable
-from fraud.pipeline import IdempotencyConflict, InvalidTransaction
+from fraud.pipeline import IdempotencyConflict, InvalidTransaction, TransactionImported
 from fraud.profiles.store import ProfileUnavailable
 
 log = logging.getLogger(__name__)
@@ -82,8 +84,12 @@ def _safe_field(parts: tuple[Any, ...]) -> str:
 
 def field_errors_from_validation(exc: ValidationError) -> list[FieldError]:
     """One entry per error. The message is a pydantic message that never includes the input."""
+    return _field_errors(exc.errors(include_input=False, include_url=False, include_context=False))
+
+
+def _field_errors(errors: Any) -> list[FieldError]:
     out: list[FieldError] = []
-    for e in exc.errors(include_input=False, include_url=False, include_context=False):
+    for e in errors:
         kind = e["type"]
         if kind == "extra_forbidden":
             msg = "Unknown field"
@@ -118,6 +124,26 @@ def install_error_handlers(app: FastAPI) -> None:
             request, 400, "invalid_request", "Invalid request.", field_errors_from_validation(exc)
         )
 
+    @app.exception_handler(RequestValidationError)
+    async def _request_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI-level errors (path/query/header params of later routes): same envelope, no input
+        details = _field_errors(
+            [{"type": e["type"], "loc": e["loc"], "msg": e["msg"]} for e in exc.errors()]
+        )
+        return error_response(request, 400, "invalid_request", "Invalid request.", details)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        codes = {404: "not_found", 405: "method_not_allowed"}
+        messages = {404: "Not found.", 405: "Method not allowed."}
+        return error_response(
+            request,
+            exc.status_code,
+            codes.get(exc.status_code, "http_error"),
+            messages.get(exc.status_code, "Request failed."),
+            headers=dict(exc.headers) if exc.headers else None,
+        )
+
     @app.exception_handler(InvalidTransaction)
     async def _invalid(request: Request, exc: InvalidTransaction) -> JSONResponse:
         details = [FieldError(field=k, message=v) for k, v in sorted(exc.field_errors.items())]
@@ -130,7 +156,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(IdempotencyConflict)
     async def _conflict(request: Request, exc: IdempotencyConflict) -> JSONResponse:
-        if "without scoring" in str(exc):
+        if isinstance(exc, TransactionImported):
             return error_response(
                 request,
                 409,
