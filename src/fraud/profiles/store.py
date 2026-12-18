@@ -64,6 +64,10 @@ class RedisProfileStore:
         self._engine = engine  # when set, a missing key in update() is loaded from the DB
 
     @property
+    def client(self) -> redis.Redis:
+        return self._r
+
+    @property
     def settings(self) -> Settings:
         return self._settings
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -18,8 +19,6 @@ from fraud.runtime_config import ConfigStore
 
 log = logging.getLogger(__name__)
 
-ANONYMOUS = "anonymous"
-
 
 @dataclass
 class Services:
@@ -30,6 +29,7 @@ class Services:
     scoring: ScoringService
     settings: Settings
     close: Callable[[], None] = field(default=lambda: None)  # disposes what the app created
+    clock: Callable[[], float] = time.time  # epoch seconds; auth cache and rate-limit windows
 
 
 def build_services(
@@ -76,10 +76,3 @@ def build_services(
 def get_services(request: Request) -> Services:
     services: Services = request.app.state.services
     return services
-
-
-def authenticate(request: Request) -> str:
-    """Caller identity (spec §5.1). PLACEHOLDER until Task 17 (API key / mTLS and rate limiting):
-    Task 17 replaces this dependency (same name, same ``-> str`` contract), so route signatures
-    do not change."""
-    return ANONYMOUS

@@ -308,7 +308,7 @@ def test_logs_have_request_id_and_no_body(
 
 
 def test_caller_id_comes_from_authenticate_dependency(env: Env) -> None:
-    from fraud.api.deps import authenticate
+    from fraud.api.auth import authenticate
 
     seen: list[str] = []
 
@@ -322,7 +322,7 @@ def test_caller_id_comes_from_authenticate_dependency(env: Env) -> None:
         assert post(c, body(transaction_id="api-a1")).status_code == 200
         app.dependency_overrides[authenticate] = lambda: "caller-42"
         assert post(c, body(transaction_id="api-a2")).status_code == 200
-    assert seen == ["anonymous", "caller-42"]
+    assert seen == ["test-caller", "caller-42"]
 
 
 def test_startup_tolerates_missing_model_and_warns(

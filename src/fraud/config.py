@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     db_max_overflow: int = 10
     db_pool_timeout_seconds: float = 2.0
     config_refresh_seconds: int = 5
+    auth_cache_seconds: int = 30  # a disabled caller keeps working for up to this long
+    auth_stale_max_seconds: int = 300  # serve an expired cache entry this long if the DB is down
+    # PLACEHOLDER (owner-owned, spec §14): default per-caller limit for `fraud callers add`
+    default_rate_limit_per_sec: int = 50
 
     max_future_skew_seconds: int = 300
     max_past_age_hours: int = 24

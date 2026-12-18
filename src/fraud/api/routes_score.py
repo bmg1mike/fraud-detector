@@ -9,7 +9,8 @@ from anyio import to_thread
 from fastapi import APIRouter, Depends, Request
 from pydantic import ValidationError
 
-from fraud.api.deps import Services, authenticate, get_services
+from fraud.api.auth import authenticate
+from fraud.api.deps import Services, get_services
 from fraud.api.errors import RETRY_AFTER_SECONDS, ApiError, field_errors_from_validation
 from fraud.api.schemas import ErrorBody, ScoreRequest, ScoreResponse
 

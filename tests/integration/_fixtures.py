@@ -97,7 +97,9 @@ def env(
     # load of every partition) can exceed 30 ms on a laptop Docker VM and make tests flaky.
     settings = settings.model_copy(update={"profile_db_fallback_timeout_ms": 2000})
     with pg_engine.begin() as c:
-        c.execute(text("TRUNCATE runtime_config_versions, model_registry RESTART IDENTITY"))
+        c.execute(
+            text("TRUNCATE runtime_config_versions, model_registry, api_callers RESTART IDENTITY")
+        )
     version = _register(pg_engine, settings, trained)
     admin_config = ConfigStore(pg_engine, settings)
     admin_config.publish(

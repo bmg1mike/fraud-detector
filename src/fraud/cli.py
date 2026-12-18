@@ -23,6 +23,8 @@ config_app = typer.Typer(no_args_is_help=True, help="Runtime configuration.")
 app.add_typer(config_app, name="config")
 rules_app = typer.Typer(no_args_is_help=True, help="Rule management.")
 app.add_typer(rules_app, name="rules")
+callers_app = typer.Typer(no_args_is_help=True, help="API callers and keys.")
+app.add_typer(callers_app, name="callers")
 
 
 @app.command("train")
@@ -186,3 +188,45 @@ def rules_list() -> None:
     """List the current rules."""
     for r in _store().current().rules:
         typer.echo(f"{r.rule_id}\t{r.action}\t{r.mode}\t{'enabled' if r.enabled else 'disabled'}")
+
+
+@callers_app.command("add")
+def callers_add(
+    name: str = typer.Argument(..., help="Caller id (appears in logs and audit records)."),
+    rate: int | None = typer.Option(None, "--rate", help="Requests per second."),
+) -> None:
+    """Create a caller and print its API key ONCE (only a hash is stored)."""
+    from fraud.api.auth import create_caller
+
+    settings, engine = _engine()
+    try:
+        key = create_caller(engine, name, rate or settings.default_rate_limit_per_sec)
+    except ValueError as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(2) from e
+    typer.echo(f"caller {name} created. API key (shown once, store it now):")
+    typer.echo(key)
+
+
+@callers_app.command("disable")
+def callers_disable(name: str = typer.Argument(...)) -> None:
+    """Disable a caller (takes effect within the auth cache TTL, 30 s by default)."""
+    from fraud.api.auth import disable_caller
+
+    _, engine = _engine()
+    if not disable_caller(engine, name):
+        typer.echo(f"error: no active caller {name!r}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"caller {name} disabled")
+
+
+@callers_app.command("list")
+def callers_list() -> None:
+    """List callers (never keys)."""
+    from fraud.api.auth import list_callers
+
+    _, engine = _engine()
+    for c in list_callers(engine):
+        typer.echo(
+            f"{c.caller_id}\trate={c.rate_limit_per_sec}/s\t{'active' if c.active else 'disabled'}"
+        )

@@ -9,7 +9,8 @@ from anyio import to_thread
 from fastapi import APIRouter, Depends, Path, Request
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
 
-from fraud.api.deps import Services, authenticate, get_services
+from fraud.api.auth import authenticate
+from fraud.api.deps import Services, get_services
 from fraud.api.errors import ApiError
 from fraud.api.schemas import ErrorBody, FieldError, ReasonOut
 from fraud.db import repo
@@ -135,7 +136,11 @@ async def post_outcome(
     return AcceptedResponse(request_id=request.state.request_id)
 
 
-@router.get("/v1/transactions/score", include_in_schema=False)
+@router.get(
+    "/v1/transactions/score",
+    include_in_schema=False,
+    dependencies=[Depends(authenticate)],
+)
 async def score_wrong_method() -> None:
     """``score`` is the scoring route, not a transaction id: keep answering 405 (with ``Allow``)
     instead of letting ``GET /v1/transactions/{id}`` treat it as an unknown transaction."""
