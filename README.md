@@ -204,12 +204,14 @@ and mitigations in [RUNBOOK §17](deploy/RUNBOOK.md#17-known-gaps-not-implemente
   `feature_mask` (no absolute-amount or account-age features). Not for real money decisions.
 - **M16** — foreign-currency payments are rejected (owner decision).
 - **H6** — late/concurrent arrivals break training/serving parity; no training from audited vectors.
+- **H6-labels** — a fraud label back-dated (`reported_at`) before later payments of the sender
+  leaks into those payments' training features (look-ahead); live scoring could not know it.
 - **H7** — no audit hash chain or external anchor (per-row hash only).
 - **H10** — profile rebuild is not generation-based (run it in a quiet period).
 - **H12** — no caller scopes, self-declared `--by`, no four-eyes approval.
 - **M7** — parallel bursts can pass the velocity checks (no atomic burst counters).
 - **M8** — a later `legitimate` label does not clear confirmed fraud; `declined → completed` does
-  not re-add spend.
+  not re-add spend (labels are never deleted; a rebuild reproduces the same mark).
 - **M14** — no parallel replay for bank-scale training/rebuilds.
 - **H3** — `thresholds recommend --from-live` not built.
 - Fixed-window rate limiter (up to 2× at a window boundary); failed authentication is not rate

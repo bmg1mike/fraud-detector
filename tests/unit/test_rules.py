@@ -157,3 +157,11 @@ def test_default_rules_file_loads():
     assert len(rules) == 4
     assert all(r.mode == "dry_run" for r in rules)
     assert not has_active_block_rule(rules)
+
+
+def test_default_transfer_limit_applies_to_transfers_only():
+    """AMOUNT_LIMIT_TRANSFER is a single-TRANSFER limit: it must not fire on card, wallet etc."""
+    rules = {r.rule_id: r for r in load_rules(yaml.safe_load(DEFAULT_YAML.read_text())["rules"])}
+    assert rules["AMOUNT_LIMIT_TRANSFER"].payment_types == ("transfer",)
+    others = {k: r for k, r in rules.items() if k != "AMOUNT_LIMIT_TRANSFER"}
+    assert all(r.payment_types is None for r in others.values())

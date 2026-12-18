@@ -3,6 +3,7 @@
 rules:
   - rule_id: AMOUNT_LIMIT_TRANSFER
     description: Transfer above the single-payment limit  # placeholder value
+    payment_types: [transfer]
     conditions:
       - {feature: amount, op: gt, value: 5000000}  # placeholder
     action: block

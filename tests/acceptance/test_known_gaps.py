@@ -52,6 +52,25 @@ def test_gap_h6_late_arrival_keeps_training_parity(stack: Stack) -> None:
 
 @pytest.mark.xfail(
     strict=True,
+    reason="H6-labels: a fraud label is timed at its reported_at (never before the payment), so a "
+    "label posted late but back-dated before a later payment puts the confirmed-fraud mark into "
+    "that payment's TRAINING features although live scoring could not know it (look-ahead).",
+)
+def test_gap_h6_labels_back_dated_label_keeps_training_parity(stack: Stack) -> None:
+    sender = new_id("acc-backdated")
+    now = datetime.now(UTC)
+    first = stack.payload(sender, timestamp=(now - timedelta(minutes=30)).isoformat())
+    stack.scored(first)
+    second = stack.payload(sender, timestamp=(now - timedelta(minutes=10)).isoformat())
+    stack.scored(second)  # scored before any label exists: prior_confirmed_fraud = 0 live
+    back_dated = now - timedelta(minutes=20)  # posted now, reported as before the 2nd payment
+    assert stack.feedback(first["transaction_id"], "fraud", back_dated).status_code == 202
+    _, out = stack.replay(second["transaction_id"], "--no-rescore")
+    assert out["checks"]["training_features"] is True, out["feature_mismatches"]
+
+
+@pytest.mark.xfail(
+    strict=True,
     reason="H7: audit rows carry a per-row content hash only (no hash chain, no external anchor): "
     "someone with write access who recomputes the hash is not detected.",
 )
@@ -220,7 +239,7 @@ def test_gap_fixed_window_rate_limit_boundary() -> None:
 
 def test_gap_list_is_documented() -> None:
     """The gap ids above are listed in the README and the runbook (never silently omitted)."""
-    ids = ["H6", "H7", "H10", "H12", "M7", "M8", "M14", "M16", "B1", "H3"]
+    ids = ["H6", "H6-labels", "H7", "H10", "H12", "M7", "M8", "M14", "M16", "B1", "H3"]
     for doc in ("README.md", "deploy/RUNBOOK.md"):
         text = (REPO / doc).read_text(encoding="utf-8")
         missing = [i for i in ids if i not in text]
