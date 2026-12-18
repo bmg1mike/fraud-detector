@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     max_past_age_hours: int = 24
     max_clock_skew_seconds: int = 300  # feedback/outcome event times may not be later than this
     reconcile_label_window_hours: int = 48
+    import_batch_size: int = 500  # rows per transaction in `fraud import-history`
+    import_max_reported_rejections: int = 1000  # rejected rows listed in a report (all counted)
 
     receiver_memory: int = 1000
     label_maturity_days: int = 30

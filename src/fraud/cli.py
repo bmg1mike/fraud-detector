@@ -117,6 +117,30 @@ def profiles_reconcile(
         raise typer.Exit(1)
 
 
+@app.command("import-history")
+def import_history_cmd(
+    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    caller: str = typer.Option(..., "--caller", help="Caller id recorded on the rows."),
+) -> None:
+    """Import historical transactions from CSV (unscored), then rebuild profiles."""
+    from fraud.importer import import_history
+
+    settings, store, engine = _deps()
+    try:
+        rep = import_history(engine, store, settings, path, caller)
+    except (ValueError, OSError) as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(2) from e
+    typer.echo(
+        f"inserted={rep.inserted} duplicates={rep.duplicates} rejected={rep.rejected_total} "
+        f"labels={rep.labels} rebuilt_from={rep.replayed}"
+    )
+    for row, why in rep.rejected:
+        typer.echo(f"row {row}: {why}", err=True)
+    if rep.rejected_total:
+        raise typer.Exit(1)
+
+
 def _store() -> ConfigStore:
     settings, engine = _engine()
     return ConfigStore(engine, settings)
