@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,7 @@ from typing import Any
 import lightgbm as lgb
 import numpy as np
 
-from fraud.config import Settings
+from fraud.config import RuntimeConfig, Settings
 from fraud.features.definitions import FEATURE_ORDER, FEATURE_SET_VERSION, FeatureVector
 from fraud.runtime_config import ConfigStore
 from fraud.training.evaluate import corrected_probability, probability_to_score
@@ -50,6 +52,12 @@ class LoadedModel:
             data = model_file.read_bytes()
         except (OSError, ValueError) as e:
             raise ModelUnavailable(f"model {version}: cannot read artifacts: {e}") from e
+        if not isinstance(meta, dict) or not {
+            "feature_set_version",
+            "payment_types",
+            "prob_logit_offset",
+        } <= set(meta):
+            raise ModelUnavailable(f"model {version}: malformed metadata.json")
         if meta.get("feature_set_version") != FEATURE_SET_VERSION:
             raise ModelUnavailable(
                 f"model {version}: feature_set_version {meta.get('feature_set_version')!r} "
@@ -73,7 +81,10 @@ class LoadedModel:
         return cls(version, booster, offset)
 
     def _x(self, fv: FeatureVector) -> np.ndarray:
-        row = [fv.values.get(n) for n in self._col_names]
+        missing = [n for n in self._col_names if n not in fv.values]
+        if missing:
+            raise ModelUnavailable(f"model {self.version}: feature vector lacks {missing}")
+        row = [fv.values[n] for n in self._col_names]
         return np.array([[np.nan if v is None else v for v in row]], dtype=float)
 
     def _score(self, x: np.ndarray) -> tuple[float, int]:
@@ -104,53 +115,91 @@ class LoadedModel:
 
 
 class ModelProvider:
-    def __init__(self, config_store: ConfigStore, settings: Settings) -> None:
+    """Serves the configured active/shadow models.
+
+    A bad ACTIVE version fails closed (ModelUnavailable); the previous good model stays cached
+    (load-before-evict) but is never served under a different configured version."""
+
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        settings: Settings,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._store = config_store
         self._settings = settings
-        self._lock = threading.Lock()
+        self._clock = clock
+        self._active_lock = threading.Lock()
+        self._shadow_lock = threading.Lock()
+        self._fail_lock = threading.Lock()
         self._models: dict[str, LoadedModel] = {}
-        self._failed: set[str] = set()
+        self._active_fail: dict[str, tuple[float, str]] = {}
+        self._shadow_failed: set[str] = set()
 
     def _load(self, version: str) -> LoadedModel:
-        m = self._models.get(version)
-        if m is not None:
-            return m
-        with self._lock:
-            m = self._models.get(version)
-            if m is None:
-                m = LoadedModel.load(self._settings.model_dir / version, version, self._settings)
-                self._models[version] = m
-                self._failed.discard(version)
-            return m
+        return LoadedModel.load(self._settings.model_dir / version, version, self._settings)
 
-    def _prune(self, keep: set[str | None]) -> None:
-        with self._lock:
-            for v in [v for v in self._models if v not in keep]:
-                del self._models[v]
-            self._failed &= {v for v in keep if v}
+    def _prune(self, cfg: RuntimeConfig) -> None:
+        keep = {cfg.active_model_version, cfg.shadow_model_version}
+        for v in [v for v in list(self._models) if v not in keep]:
+            self._models.pop(v, None)
+        with self._fail_lock:
+            self._shadow_failed &= {cfg.shadow_model_version or ""}
+            for v in [v for v in self._active_fail if v != cfg.active_model_version]:
+                del self._active_fail[v]
 
     def active(self) -> LoadedModel:
         cfg = self._store.current()
         v = cfg.active_model_version
         if v is None:
             raise ModelUnavailable("no active model configured")
-        if v not in self._models:
-            self._prune({v, cfg.shadow_model_version})
-        return self._load(v)
+        m = self._models.get(v)
+        if m is None:
+            with self._active_lock:
+                m = self._models.get(v)
+                if m is None:
+                    failed = self._active_fail.get(v)
+                    if failed is not None and self._clock() < failed[0]:
+                        raise ModelUnavailable(failed[1])
+                    try:
+                        m = self._load(v)
+                    except ModelUnavailable as e:
+                        ttl = self._settings.config_refresh_seconds
+                        self._active_fail[v] = (self._clock() + ttl, str(e))
+                        raise
+                    self._models[v] = m
+                    self._active_fail.pop(v, None)
+        self._prune(cfg)
+        return m
 
     def shadow(self) -> LoadedModel | None:
-        cfg = self._store.current()
-        v = cfg.shadow_model_version
-        if v is None or v in self._failed:
-            return None
+        v: str | None = None
         try:
-            return self._load(v)
-        except ModelUnavailable:
-            with self._lock:
-                first = v not in self._failed
-                self._failed.add(v)
-            if first:
-                log.warning("shadow model %s failed to load; shadow disabled", v, exc_info=True)
+            cfg = self._store.current()
+            v = cfg.shadow_model_version
+            if v is None:
+                return None
+            m = self._models.get(v)
+            if m is not None:
+                return m
+            with self._fail_lock:
+                if v in self._shadow_failed:
+                    return None
+            with self._shadow_lock:
+                m = self._models.get(v) or self._load(v)
+                self._models[v] = m
+            if cfg.active_model_version in self._models:
+                self._prune(cfg)
+            return m
+        except Exception:
+            if v is not None:
+                with self._fail_lock:
+                    first = v not in self._shadow_failed
+                    self._shadow_failed.add(v)
+                if first:
+                    log.warning("shadow model %s failed to load; shadow disabled", v, exc_info=True)
+            else:
+                log.warning("shadow model resolution failed", exc_info=True)
             return None
 
     def preload(self) -> None:

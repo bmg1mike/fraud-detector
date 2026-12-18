@@ -195,3 +195,91 @@ def test_active_load_failure_raises(reg: Engine, settings: Settings) -> None:
     store.publish({"active_model_version": v1}, "a", "r")
     with pytest.raises(ModelUnavailable):
         ModelProvider(store, settings).active()
+
+
+def test_bad_active_fails_closed_keeps_old_and_negative_caches(
+    reg: Engine, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v1, _ = _register(reg, settings)
+    v2, _ = _register(reg, settings)
+    (settings.model_dir / v2 / "model.txt").write_text("garbage")
+    clock = [0.0]
+    store = ConfigStore(reg, settings, clock=lambda: clock[0])
+    store.publish({"active_model_version": v1}, "a", "r")
+    p = ModelProvider(store, settings, clock=lambda: clock[0])
+    good = p.active()
+    calls: list[str] = []
+    real = LoadedModel.load.__func__  # type: ignore[attr-defined]
+
+    def counting(cls: Any, d: Any, v: str, s: Settings) -> LoadedModel:
+        calls.append(v)
+        return real(cls, d, v, s)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(LoadedModel, "load", classmethod(counting))
+    store.publish({"active_model_version": v2}, "a", "r")
+    clock[0] = 100.0
+    for _ in range(3):
+        with pytest.raises(ModelUnavailable):
+            p.active()
+    assert calls == [v2]  # negative cached
+    clock[0] = 1000.0  # past TTL -> retried once
+    with pytest.raises(ModelUnavailable):
+        p.active()
+    assert calls == [v2, v2]
+    store.publish({"active_model_version": v1}, "a", "r")
+    clock[0] = 2000.0
+    assert p.active() is good
+    assert calls == [v2, v2]  # served from cache, no disk read
+
+
+def test_shadow_never_raises_on_config_failure(reg: Engine, settings: Settings) -> None:
+    class Boom:
+        def current(self) -> Any:
+            raise RuntimeError("db down")
+
+    assert ModelProvider(Boom(), settings).shadow() is None  # type: ignore[arg-type]
+
+
+def test_prune_on_shadow_change(reg: Engine, settings: Settings) -> None:
+    v1, _ = _register(reg, settings)
+    v2, _ = _register(reg, settings)
+    v3, _ = _register(reg, settings)
+    clock = [0.0]
+    store = ConfigStore(reg, settings, clock=lambda: clock[0])
+    store.publish({"active_model_version": v1, "shadow_model_version": v2}, "a", "r")
+    p = ModelProvider(store, settings)
+    p.preload()
+    store.publish({"shadow_model_version": v3}, "a", "r")
+    clock[0] = 100.0
+    sh = p.shadow()
+    assert sh is not None and sh.version == v3
+    assert set(p._models) == {v1, v3}
+
+
+@pytest.mark.parametrize("content", ["[1, 2]", '{"feature_set_version": "fs-1"}'])
+def test_malformed_metadata_refused(model: Any, settings: Settings, content: str) -> None:
+    v, _ = model
+    (settings.model_dir / v / "metadata.json").write_text(content)
+    with pytest.raises(ModelUnavailable, match="metadata"):
+        LoadedModel.load(settings.model_dir / v, v, settings)
+
+
+def test_missing_feature_key_raises(model: Any, settings: Settings) -> None:
+    v, _ = model
+    m = LoadedModel.load(settings.model_dir / v, v, settings)
+    fv = _fv(_row())
+    del fv.values["amt_ratio_30d"]
+    with pytest.raises(ModelUnavailable, match="lacks"):
+        m.predict(fv)
+
+
+def test_concurrent_predict_identical(model: Any, settings: Settings) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    v, _ = model
+    m = LoadedModel.load(settings.model_dir / v, v, settings)
+    fv = _fv(_row(11))
+    ref = m.predict(fv)
+    with ThreadPoolExecutor(8) as ex:
+        outs = list(ex.map(lambda _: m.predict(fv), range(64)))
+    assert all(o == ref for o in outs)
