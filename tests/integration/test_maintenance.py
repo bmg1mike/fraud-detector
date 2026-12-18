@@ -19,6 +19,16 @@ from fraud.profiles.store import ProfileUnavailable, RedisProfileStore
 T0 = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
 
 
+def _insert_scored(conn: Connection, t: Any) -> None:
+    """A scored transaction whose profile update failed: reconcile's input. Stored with the import
+    helper, then marked scored (reconcile never applies imported rows, final review I2)."""
+    assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    conn.execute(
+        text("UPDATE transactions SET scored = true WHERE transaction_id = :t"),
+        {"t": t.transaction_id},
+    )
+
+
 def test_rebuild_equals_live(
     redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
@@ -74,7 +84,7 @@ def test_reconcile_applies_exactly_once(
     redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
     t = make_txn(transaction_id="u1", sender_account_id="S1", timestamp=T0)
-    assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    _insert_scored(conn, t)
     conn.commit()
     st = RedisProfileStore(redis_client, settings)
     assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0).applied == 1
@@ -87,7 +97,7 @@ def test_reconcile_when_redis_already_applied_but_mark_missing(
     redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
     t = make_txn(transaction_id="u1", sender_account_id="S1", timestamp=T0)
-    assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    _insert_scored(conn, t)
     conn.commit()
     st = RedisProfileStore(redis_client, settings)
     st.update("S1", lambda p: p.apply_attempt(t, False, settings))
@@ -100,7 +110,7 @@ def test_reconcile_skips_recent(
     redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
 ) -> None:
     t = make_txn(transaction_id="u1", timestamp=T0)
-    assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    _insert_scored(conn, t)
     conn.commit()
     st = RedisProfileStore(redis_client, settings)
     assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=3600).applied == 0
@@ -118,7 +128,7 @@ def test_reconcile_after_eviction_equals_rebuild(
 ) -> None:
     for tid, h in (("a", 0), ("b", 10), ("c", 20)):
         t = make_txn(transaction_id=tid, sender_account_id="S1", timestamp=T0 + timedelta(hours=h))
-        assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+        _insert_scored(conn, t)
     repo.insert_label(conn, "c", Label.FRAUD, "ops", T0 + timedelta(hours=21), None)
     # a and c already applied; b (older, unapplied) is reconciled after the key was evicted
     conn.execute(text("UPDATE transactions SET profile_applied=true WHERE transaction_id<>'b'"))
@@ -177,7 +187,7 @@ def test_reconcile_failure_does_not_starve_rest(
 ) -> None:
     for tid in ("u1", "u2", "u3"):
         t = make_txn(transaction_id=tid, sender_account_id="S1", timestamp=T0 + timedelta(hours=1))
-        assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+        _insert_scored(conn, t)
     conn.commit()
     real = maintenance._apply
 
@@ -208,7 +218,7 @@ def test_reconcile_old_txn_after_eviction_no_double_count(
 ) -> None:
     for tid, d in (("t1", 0), ("t2", 5), ("t3", 10)):
         t = make_txn(transaction_id=tid, sender_account_id="S1", timestamp=T0 + timedelta(days=d))
-        assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+        _insert_scored(conn, t)
     conn.execute(text("UPDATE transactions SET profile_applied=true WHERE transaction_id<>'t1'"))
     conn.commit()
     st = RedisProfileStore(redis_client, settings)
@@ -239,3 +249,46 @@ def test_cli_reconcile_failure_exits_nonzero(
     res = CliRunner().invoke(app, ["profiles", "reconcile"])
     assert res.exit_code == 1
     assert "applied=2" in res.output and "failed=1" in res.output
+
+
+def test_reconcile_never_double_applies_rows_a_rebuild_applied(
+    redis_client: Any,
+    settings: Settings,
+    pg_engine: Any,
+    conn: Connection,
+    make_txn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Final review I2. Imported history rows are made consistent by a rebuild only, never by
+    reconcile; and a row a rebuild applied after reconcile listed it is not applied again (an
+    old attempt is outside the 48 h idempotency window of ``apply_attempt``)."""
+    for tid, days in (("imp-1", -30), ("imp-2", -20), ("imp-3", -10)):  # bulk-imported history
+        t = make_txn(transaction_id=tid, sender_account_id="S1", timestamp=T0 + timedelta(days))
+        assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    for tid, days in (("scored-old", -5), ("scored-new", 0)):  # scored live; updates failed
+        t = make_txn(transaction_id=tid, sender_account_id="S1", timestamp=T0 + timedelta(days))
+        assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    conn.execute(text("UPDATE transactions SET scored = true WHERE transaction_id LIKE 'scored-%'"))
+    conn.commit()
+    st = RedisProfileStore(redis_client, settings)
+    as_of = T0 + timedelta(days=1)
+    real = repo.list_unapplied
+    listed: list[str] = []
+
+    def list_then_rebuild(c: Connection, older_than: datetime) -> list[str]:
+        listed.extend(real(c, older_than))
+        rebuild_profiles(pg_engine, st, settings, as_of)  # runs between the list and the loop
+        return list(listed)
+
+    monkeypatch.setattr(repo, "list_unapplied", list_then_rebuild)
+    rep = reconcile_unapplied(pg_engine, st, settings, older_than_seconds=-60)
+    assert sorted(listed) == ["scored-new", "scored-old"]  # imported rows are never listed
+    assert (rep.applied, rep.failed) == (0, 0)  # both were applied by the rebuild meanwhile
+    got = st.get("S1")
+    monkeypatch.undo()
+    rebuild_profiles(pg_engine, st, settings, as_of)
+    want = st.get("S1")
+    assert got is not None and want is not None and want.n_prior == 5
+    assert got.to_json() == want.to_json()
+    with pg_engine.connect() as c:
+        assert repo.count_unapplied(c, datetime.now(UTC) + timedelta(minutes=1)) == 0

@@ -172,7 +172,8 @@ def profiles_show(sender: str = typer.Argument(..., help="Sender account id.")) 
 def profiles_reconcile(
     older_than_seconds: int = typer.Option(60, help="Only transactions received this long ago."),
 ) -> None:
-    """Apply transactions whose profile update was never recorded."""
+    """Apply scored transactions whose profile update was never recorded (imported rows are
+    left to `fraud profiles rebuild`)."""
     settings, store, engine = _deps()
     report = reconcile_unapplied(engine, store, settings, older_than_seconds)
     typer.echo(

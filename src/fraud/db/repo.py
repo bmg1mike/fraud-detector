@@ -500,12 +500,15 @@ def recent_fraud_labels(conn: Connection, since: datetime) -> list[tuple[str, da
 
 
 def list_unapplied(conn: Connection, older_than: datetime) -> list[str]:
-    """transaction_ids whose profile update is not yet applied and were received before the cutoff
-    (served by the partial index on profile_applied = false)."""
+    """SCORED transaction_ids whose profile update is not yet applied and were received before the
+    cutoff (served by the partial index on profile_applied = false). Bulk-imported (unscored) rows
+    are never listed: a rebuild makes them consistent; re-applying an old imported attempt after
+    a rebuild would count it twice (``apply_attempt`` is idempotent only within 48 h)."""
     rows = conn.execute(
         select(transactions.c.transaction_id)
         .where(
             transactions.c.profile_applied == false(),
+            transactions.c.scored == true(),
             transactions.c.received_at < older_than,
         )
         .order_by(transactions.c.received_at, transactions.c.transaction_id)
@@ -514,10 +517,12 @@ def list_unapplied(conn: Connection, older_than: datetime) -> list[str]:
 
 
 def count_unapplied(conn: Connection, older_than: datetime) -> int:
-    """How many transactions are unapplied and received before the cutoff (partial index)."""
+    """How many SCORED transactions are unapplied and received before the cutoff (partial
+    index); the reconcile backlog, so imported rows awaiting a rebuild are not counted."""
     n = conn.execute(
         select(func.count()).where(
             transactions.c.profile_applied == false(),
+            transactions.c.scored == true(),
             transactions.c.received_at < older_than,
         )
     ).scalar_one()

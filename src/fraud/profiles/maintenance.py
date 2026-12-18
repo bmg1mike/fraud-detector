@@ -78,16 +78,19 @@ def rebuild_profiles(
         if tid in replayed:
             continue
         with engine.begin() as conn:
-            _reconcile_one(engine, store, settings, conn, tid)
+            # forced: a live update during the window may have been overwritten by put_many
+            _reconcile_one(engine, store, settings, conn, tid, force=True)
     return len(applied)
 
 
 def reconcile_unapplied(
     engine: Engine, store: RedisProfileStore, settings: Settings, older_than_seconds: int = 60
 ) -> ReconcileReport:
-    """Apply (idempotently) and mark every transaction received more than ``older_than_seconds``
-    ago whose profile update was not recorded. Safe to run repeatedly and concurrently with
-    live traffic. A failing item is logged and counted; it does not stop the rest."""
+    """Apply (idempotently) and mark every SCORED transaction received more than
+    ``older_than_seconds`` ago whose profile update was not recorded. Safe to run repeatedly and
+    concurrently with live traffic and with a rebuild (a row applied meanwhile is skipped).
+    Imported rows are left to rebuilds. A failing item is logged and counted; it does not stop
+    the rest. ``applied`` counts the transactions actually applied by this run."""
     cutoff = datetime.now(UTC) - timedelta(seconds=older_than_seconds)
     with engine.connect() as conn:
         ids = repo.list_unapplied(conn, cutoff)
@@ -95,8 +98,8 @@ def reconcile_unapplied(
     for tid in ids:
         try:
             with engine.begin() as conn:
-                _reconcile_one(engine, store, settings, conn, tid)
-            ok += 1
+                if _reconcile_one(engine, store, settings, conn, tid):
+                    ok += 1
         except (ProfileUnavailable, SQLAlchemyError):
             log.exception("reconcile failed for %s", tid)
             failed += 1
@@ -191,17 +194,27 @@ def _sweep_labels(engine: Engine, store: RedisProfileStore, settings: Settings) 
 
 
 def _reconcile_one(
-    engine: Engine, store: RedisProfileStore, settings: Settings, conn: Connection, tid: str
-) -> None:
+    engine: Engine,
+    store: RedisProfileStore,
+    settings: Settings,
+    conn: Connection,
+    tid: str,
+    *,
+    force: bool = False,
+) -> bool:
     """Apply one transaction under its row lock (the one ``record_outcome`` takes), so an outcome
     recorded concurrently is either seen here or sees ``profile_applied`` and removes the spend
     itself. The ``spend_removed`` flag is the authority: when the outcome is declined/abandoned,
     the transaction was not blocked and its spend has not been removed, remove it here (after
     applying the attempt) and record that. Residual window: a crash after the Redis write but
-    before this transaction commits removes twice on the next run (a rebuild repairs it)."""
+    before this transaction commits removes twice on the next run (a rebuild repairs it).
+
+    ``profile_applied`` is re-checked under the lock: a row applied since it was listed (by a
+    rebuild, or a concurrent reconcile) is skipped, unless ``force`` (the rebuild catch-up).
+    Returns True if the transaction was applied here."""
     state = repo.lock_state(conn, tid)
-    if state is None:
-        return
+    if state is None or (state.profile_applied and not force):
+        return False
     remove = (
         state.outcome in (Outcome.DECLINED, Outcome.ABANDONED)
         and not state.blocked
@@ -211,6 +224,7 @@ def _reconcile_one(
     repo.mark_profile_applied(conn, tid)
     if remove:
         repo.mark_spend_removed(conn, tid)
+    return True
 
 
 def _apply(

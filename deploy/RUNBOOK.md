@@ -206,6 +206,9 @@ docker compose run --rm -v /secure/history:/data:ro cli \
 | Profile schema or feature-window change | `fraud profiles rebuild` |
 | Inspect one sender | `fraud profiles show SENDER` (sensitive output) |
 
+- `reconcile` applies only **scored** transactions whose profile update is missing, and skips a
+  row that was applied since it was listed (e.g. by a rebuild). Imported history rows are made
+  consistent by `rebuild` only (the import runs one at its end).
 - `rebuild` clears `profiles:ready`, deletes `profile:v1:*`, replays the **full** ledger history
   (ruling R3), writes profiles back and sets the marker again. While it runs, requests use the
   Postgres fallback. It is **not generation-based** (review H10): a live update between the

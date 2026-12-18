@@ -111,7 +111,7 @@ PROFILE_UPDATE_FAILURES = Counter(
 )
 UNAPPLIED_BACKLOG = Gauge(
     "fraud_unapplied_backlog",
-    "Transactions with profile_applied=false older than the backlog age (computed on scrape).",
+    "Scored transactions with profile_applied=false older than the backlog age (on scrape).",
     registry=REGISTRY,
 )
 UNAPPLIED_CHECK_FAILED = Gauge(
