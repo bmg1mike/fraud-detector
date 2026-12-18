@@ -33,16 +33,52 @@ class EvalReport:
         return d
 
 
-def predict_scores(booster: lgb.Booster, X: pd.DataFrame) -> np.ndarray:
-    """Integer 0-100 scores (probability * 100, rounded). Uses only the booster's features."""
-    p = booster.predict(X[booster.feature_name()])
-    scores: np.ndarray = np.clip(np.rint(np.asarray(p) * 100.0), 0, 100).astype(int)
+def corrected_probability(raw_p: np.ndarray, logit_offset: float) -> np.ndarray:
+    """Prior-correct class-weighted probabilities: sigmoid(logit(p) + logit_offset), where
+    logit_offset = -ln(scale_pos_weight). Shared by training, evaluation and serving."""
+    p = np.clip(np.asarray(raw_p, dtype=float), 1e-15, 1.0 - 1e-15)
+    out: np.ndarray = 1.0 / (1.0 + np.exp(-(np.log(p / (1.0 - p)) + logit_offset)))
+    return out
+
+
+def booster_logit_offset(booster: lgb.Booster) -> float:
+    return float(getattr(booster, "prob_logit_offset", 0.0))
+
+
+def predict_scores(
+    booster: lgb.Booster, X: pd.DataFrame, logit_offset: float | None = None
+) -> np.ndarray:
+    """Integer 0-100 scores = round(corrected_probability * 100). Uses only the booster's
+    features. ``logit_offset`` defaults to the offset recorded on the booster by training."""
+    off = booster_logit_offset(booster) if logit_offset is None else logit_offset
+    p = corrected_probability(np.asarray(booster.predict(X[booster.feature_name()])), off)
+    scores: np.ndarray = np.clip(np.rint(p * 100.0), 0, 100).astype(int)
     return scores
 
 
-def _recall_at_fpr(y: np.ndarray, s: np.ndarray, fpr_point: float) -> float:
-    fpr, tpr, _ = roc_curve(y, s)
+def recall_at_fpr(y: np.ndarray, s: np.ndarray, fpr_point: float) -> float:
+    """Highest recall achievable with FPR <= fpr_point."""
+    fpr, tpr, _ = roc_curve(y, s, drop_intermediate=False)
     return float(tpr[fpr <= fpr_point].max())
+
+
+def _slice_metrics(
+    y: np.ndarray, s: np.ndarray, flag_threshold: int, block_threshold: int
+) -> dict[str, Any]:
+    npos = int(y.sum())
+    both = 0 < npos < len(y)
+    flagged = s >= flag_threshold
+    tp = int((flagged & (y == 1)).sum())
+    return {
+        "n": len(y),
+        "n_fraud": npos,
+        "pr_auc": float(average_precision_score(y, s)) if npos > 0 else None,
+        "flag_rate": float(flagged.mean()),
+        "block_rate": float((s >= block_threshold).mean()),
+        "precision_flag_or_above": tp / int(flagged.sum()) if flagged.any() else None,
+        "recall_flag_or_above": tp / npos if npos > 0 else None,
+        "recall_at_fpr": {str(f): recall_at_fpr(y, s, f) for f in FPR_POINTS} if both else None,
+    }
 
 
 def evaluate(
@@ -55,23 +91,15 @@ def evaluate(
     s = predict_scores(booster, frame.X)
     flagged = s >= flag_threshold
     tp = int((flagged & (y == 1)).sum())
-    per: dict[str, dict[str, Any]] = {}
-    for t in sorted({str(x) for x in frame.payment_types}):
-        m = np.asarray(frame.payment_types == t)
-        yt, st = y[m], s[m]
-        npos = int(yt.sum())
-        per[t] = {
-            "n": int(m.sum()),
-            "n_fraud": npos,
-            "pr_auc": float(average_precision_score(yt, st)) if npos > 0 else None,
-            "flag_rate": float((st >= flag_threshold).mean()),
-            "recall_flag_or_above": float(((st >= flag_threshold) & (yt == 1)).sum() / npos)
-            if npos > 0
-            else None,
-        }
+    per = {
+        t: _slice_metrics(
+            y[m := np.asarray(frame.payment_types == t)], s[m], flag_threshold, block_threshold
+        )
+        for t in sorted({str(x) for x in frame.payment_types})
+    }
     return EvalReport(
         pr_auc=float(average_precision_score(y, s)),
-        recall_at_fpr={f: _recall_at_fpr(y, s, f) for f in FPR_POINTS},
+        recall_at_fpr={f: recall_at_fpr(y, s, f) for f in FPR_POINTS},
         flag_rate=float(flagged.mean()),
         block_rate=float((s >= block_threshold).mean()),
         precision_flag_or_above=tp / int(flagged.sum()) if flagged.any() else 0.0,

@@ -9,6 +9,7 @@ from typing import Annotated
 import typer
 import yaml
 from sqlalchemy import Engine, create_engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from fraud.config import Settings
 from fraud.profiles.maintenance import rebuild_profiles, reconcile_unapplied
@@ -39,23 +40,25 @@ def train(
     from fraud.training.train import SPARKOV_FEATURE_MASK, run_training
 
     settings, engine = _engine()
-    if source == "sparkov":
-        if not data:
-            typer.echo("error: --data PATH... is required for --source sparkov", err=True)
-            raise typer.Exit(2)
-        frame = frame_from_labelled(load_sparkov(data, currency), settings)
-        mask: tuple[str, ...] = SPARKOV_FEATURE_MASK
-    elif source == "bank":
-        if until is None:
-            typer.echo("error: --until DATE is required for --source bank", err=True)
-            raise typer.Exit(2)
-        frame = frame_from_bank(
-            engine, settings, until if until.tzinfo else until.replace(tzinfo=UTC)
-        )
-        mask = ()
-    else:
-        typer.echo("error: --source must be 'sparkov' or 'bank'", err=True)
-        raise typer.Exit(2)
+    mask: tuple[str, ...]
+    try:
+        if source == "sparkov":
+            if not data:
+                raise ValueError("--data PATH... is required for --source sparkov")
+            frame = frame_from_labelled(load_sparkov(data, currency), settings)
+            mask = SPARKOV_FEATURE_MASK
+        elif source == "bank":
+            if until is None:
+                raise ValueError("--until DATE is required for --source bank")
+            frame = frame_from_bank(
+                engine, settings, until if until.tzinfo else until.replace(tzinfo=UTC)
+            )
+            mask = ()
+        else:
+            raise ValueError("--source must be 'sparkov' or 'bank'")
+    except (ValueError, OSError, KeyError, SQLAlchemyError) as e:
+        typer.echo(f"error: cannot build training data: {e}", err=True)
+        raise typer.Exit(2) from e
     try:
         res = run_training(engine, settings, frame, source, feature_mask=mask)
     except ValueError as e:  # includes ThresholdError

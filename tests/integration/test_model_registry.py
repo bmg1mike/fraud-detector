@@ -54,7 +54,7 @@ def test_register_writes_artifacts_and_row(
     assert rec.metrics is not None and rec.metrics["valid"] == {"flag_rate": 0.01}
     d = settings.model_dir / v
     assert (d / "model.txt").exists()
-    meta = json.loads((d / "metadata.json").read_text())
+    meta = json.loads((d / "metadata.json").read_text(encoding="utf-8"))
     assert meta["feature_set_version"] == "fs-1"
     assert meta["feature_mask"] == list(SPARKOV_FEATURE_MASK)
     assert meta["payment_types"] == list(settings.payment_types)
@@ -89,3 +89,54 @@ def test_run_training_end_to_end_stub_frame(
     assert rec is not None and rec.metrics is not None
     assert rec.metrics["pr_auc"] == res.report.pr_auc
     assert "valid" in rec.metrics
+
+
+def test_orphan_dir_does_not_wedge_allocation(
+    pg_engine: Engine, clean_registry: None, settings: Settings
+) -> None:
+    b, rep = _fit()
+    now = datetime.now(UTC)
+    (settings.model_dir / f"fraud-gbt-{now:%Y.%m}.1").mkdir(parents=True)
+    v = register_model(pg_engine, settings, b, rep, (50, 90), "bank", None, None)
+    assert v == f"fraud-gbt-{now:%Y.%m}.2"
+
+
+def test_db_failure_leaves_no_directory(
+    pg_engine: Engine,
+    clean_registry: None,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fraud.model import registry
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(registry, "insert_audit", boom)
+    b, rep = _fit()
+    with pytest.raises(RuntimeError, match="db down"):
+        register_model(pg_engine, settings, b, rep, (50, 90), "bank", None, None)
+    assert list(settings.model_dir.iterdir()) == []
+    with pg_engine.connect() as c:
+        assert c.execute(text("SELECT count(*) FROM model_registry")).scalar() == 0
+
+
+def test_metadata_has_prob_logit_offset(
+    pg_engine: Engine, clean_registry: None, settings: Settings
+) -> None:
+    b, rep = _fit()
+    v = register_model(pg_engine, settings, b, rep, (50, 90), "bank", None, None)
+    meta = json.loads((settings.model_dir / v / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["prob_logit_offset"] < 0
+
+
+def test_rare_fraud_end_to_end_thresholds_and_signal(
+    pg_engine: Engine, clean_registry: None, settings: Settings
+) -> None:
+    f = synthetic_frame(60_000, seed=3, fraud_rate=0.005, overlap=True)
+    res = run_training(pg_engine, settings, f, "bank")  # must not raise ThresholdError
+    assert res.valid_flag_rate <= 0.01
+    assert res.valid_block_rate <= 0.001
+    assert res.flag_threshold < res.block_threshold <= 100
+    base = res.report.n_fraud / res.report.n
+    assert res.report.pr_auc > 5 * base

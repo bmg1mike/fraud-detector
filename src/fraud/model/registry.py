@@ -20,7 +20,7 @@ from fraud.config import Settings
 from fraud.db.repo import insert_audit
 from fraud.db.tables import model_registry
 from fraud.features.definitions import FEATURE_ORDER, FEATURE_SET_VERSION
-from fraud.training.evaluate import EvalReport
+from fraud.training.evaluate import EvalReport, booster_logit_offset
 
 _MAX_ATTEMPTS = 10
 
@@ -51,15 +51,27 @@ def get_model(engine: Engine, version: str) -> ModelRecord | None:
     return None if row is None else ModelRecord(**row._mapping)
 
 
-def _next_n(engine: Engine, prefix: str) -> int:
+def _next_n(engine: Engine, model_dir: Path, prefix: str) -> int:
+    """Next free N: above every registered version AND every existing version directory."""
     with engine.connect() as c:
-        versions = c.execute(
-            select(model_registry.c.model_version).where(
-                model_registry.c.model_version.like(prefix + "%")
-            )
-        ).scalars()
-        ns = [int(v[len(prefix) :]) for v in versions if v[len(prefix) :].isdigit()]
+        names = list(
+            c.execute(
+                select(model_registry.c.model_version).where(
+                    model_registry.c.model_version.like(prefix + "%")
+                )
+            ).scalars()
+        )
+    if model_dir.is_dir():
+        names += [d.name for d in model_dir.iterdir() if d.name.startswith(prefix)]
+    ns = [int(v[len(prefix) :]) for v in names if v[len(prefix) :].isdigit()]
     return max(ns, default=0) + 1
+
+
+def _is_version_collision(e: IntegrityError) -> bool:
+    diag = getattr(e.orig, "diag", None)
+    return getattr(e.orig, "sqlstate", None) == "23505" and (
+        getattr(diag, "constraint_name", None) == "model_registry_pkey"
+    )
 
 
 def register_model(
@@ -81,23 +93,28 @@ def register_model(
     ``metrics['artifact_sha256']`` (the table has no dedicated column)."""
     now = datetime.now(UTC)
     prefix = f"fraud-gbt-{now:%Y.%m}."
-    model_text = booster.model_to_string()
-    sha = hashlib.sha256(model_text.encode()).hexdigest()
+    model_dir = Path(settings.model_dir)
+    model_bytes = booster.model_to_string().encode("utf-8")
+    sha = hashlib.sha256(model_bytes).hexdigest()
     th = {"flag": int(thresholds[0]), "block": int(thresholds[1])}
+    offset = booster_logit_offset(booster)
     metrics: dict[str, Any] = {
         **report.to_json(),
         **(extra_metrics or {}),
         "artifact_sha256": sha,
     }
+    n = _next_n(engine, model_dir, prefix)
+    last: IntegrityError | None = None
     for _ in range(_MAX_ATTEMPTS):
-        version = f"{prefix}{_next_n(engine, prefix)}"
-        d = Path(settings.model_dir) / version
+        version = f"{prefix}{n}"
+        d = model_dir / version
         try:
             d.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
-            continue  # orphan dir or concurrent writer: try the next N
+            n = max(n + 1, _next_n(engine, model_dir, prefix))
+            continue
         try:
-            (d / "model.txt").write_text(model_text)
+            (d / "model.txt").write_bytes(model_bytes)
             (d / "metadata.json").write_text(
                 json.dumps(
                     {
@@ -106,16 +123,18 @@ def register_model(
                         "feature_order": list(FEATURE_ORDER),
                         "feature_mask": list(feature_mask),
                         "payment_types": list(settings.payment_types),
+                        "prob_logit_offset": offset,
                         "thresholds": th,
                         "metrics": metrics,
                         "data_source": data_source,
                         "data_from": data_from.isoformat() if data_from else None,
                         "data_to": data_to.isoformat() if data_to else None,
-                        "sha256": hashlib.sha256((d / "model.txt").read_bytes()).hexdigest(),
+                        "sha256": sha,
                     },
                     indent=2,
                     sort_keys=True,
-                )
+                ),
+                encoding="utf-8",
             )
             with engine.begin() as conn:
                 conn.execute(
@@ -140,16 +159,20 @@ def register_model(
                             "model_version": version,
                             "data_source": data_source,
                             "feature_mask": list(feature_mask),
+                            "prob_logit_offset": offset,
                             "thresholds": th,
                             "artifact_sha256": sha,
                         },
                     ),
                 )
             return version
-        except IntegrityError:
+        except BaseException as e:
             shutil.rmtree(d, ignore_errors=True)
-            continue
-        except BaseException:
-            shutil.rmtree(d, ignore_errors=True)
+            if isinstance(e, IntegrityError) and _is_version_collision(e):
+                last = e
+                n = max(n + 1, _next_n(engine, model_dir, prefix))
+                continue
             raise
-    raise RuntimeError(f"could not allocate a model version after {_MAX_ATTEMPTS} attempts")
+    raise RuntimeError(
+        f"could not allocate a model version after {_MAX_ATTEMPTS} attempts"
+    ) from last

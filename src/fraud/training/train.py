@@ -112,13 +112,16 @@ def train_model(
         reference=dtrain,
         free_raw_data=False,
     )
-    return lgb.train(
+    booster = lgb.train(
         p,
         dtrain,
         num_boost_round=1000,
         valid_sets=[dvalid],
         callbacks=[lgb.early_stopping(50, verbose=False)],
     )
+    # Class weighting inflates probabilities; record the prior correction (see evaluate.py).
+    booster.prob_logit_offset = -float(np.log(p["scale_pos_weight"]))  # type: ignore[attr-defined]
+    return booster
 
 
 def choose_thresholds(
@@ -180,8 +183,8 @@ def run_training(
         raise ValueError("training frame is empty")
     tr, va, te = split_by_time(frame)
     booster = train_model(tr, va, params, feature_mask)
-    flag, block = choose_thresholds(predict_scores(booster, va.X))
     vs = predict_scores(booster, va.X)
+    flag, block = choose_thresholds(vs)
     valid_stats = {
         "flag_rate": float((vs >= flag).mean()),
         "block_rate": float((vs >= block).mean()),

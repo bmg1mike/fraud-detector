@@ -8,7 +8,12 @@ import pytest
 from _synth import synthetic_frame
 
 from fraud.features.definitions import FEATURE_ORDER
-from fraud.training.evaluate import EvalReport, evaluate
+from fraud.training.evaluate import (
+    EvalReport,
+    corrected_probability,
+    evaluate,
+    recall_at_fpr,
+)
 from fraud.training.train import (
     SPARKOV_FEATURE_MASK,
     ThresholdError,
@@ -37,9 +42,9 @@ def test_split_handles_timestamp_ties() -> None:
     f = synthetic_frame(100)
     f.timestamps = np.repeat(f.timestamps[:10], 10)
     tr, va, te = split_by_time(f, 0.15, 0.15)
-    for a, b in ((tr, va), (va, te)):
-        if len(a.y) and len(b.y):
-            assert a.timestamps.max() < b.timestamps.min()
+    assert len(tr.y) > 0 and len(va.y) > 0 and len(te.y) > 0
+    assert tr.timestamps.max() < va.timestamps.min()
+    assert va.timestamps.max() < te.timestamps.min()
 
 
 def test_choose_thresholds_rates_uniform() -> None:
@@ -122,3 +127,36 @@ def test_deterministic() -> None:
     a, b = train_model(tr, va), train_model(tr, va)
     assert a.model_to_string() == b.model_to_string()
     assert isinstance(a, lgb.Booster)
+
+
+def test_recall_at_fpr_hand_computed() -> None:
+    # sorted desc: 9(P) 8(N) 5(P) 4(N) 3(N) 1(N) -> (fpr,tpr): (0,.5) (.25,.5) (.25,1) (.5,1)
+    y = np.array([1, 1, 0, 0, 0, 0])
+    s = np.array([9, 5, 8, 4, 3, 1])
+    assert recall_at_fpr(y, s, 0.01) == 0.5
+    assert recall_at_fpr(y, s, 0.25) == 1.0
+    assert recall_at_fpr(y, s, 0.5) == 1.0
+
+
+def test_per_type_metrics_include_fpr_precision_block_and_single_class() -> None:
+    f = synthetic_frame()
+    tr, va, te = split_by_time(f)
+    booster = train_model(tr, va)
+    te.payment_types = te.payment_types.copy()
+    te.payment_types[:20] = "wallet"
+    te.y = te.y.copy()
+    te.y[:20] = 0
+    rep = evaluate(booster, te, 50, 90)
+    w = rep.per_payment_type["wallet"]
+    assert w["n_fraud"] == 0 and w["recall_at_fpr"] is None and w["pr_auc"] is None
+    assert w["block_rate"] is not None
+    c = rep.per_payment_type["card"]
+    assert set(c["recall_at_fpr"]) == {"0.01", "0.001"}
+    assert c["block_rate"] is not None and "precision_flag_or_above" in c
+
+
+def test_corrected_probability() -> None:
+    p = np.array([0.5, 0.9])
+    assert np.allclose(corrected_probability(p, 0.0), p)
+    out = corrected_probability(np.array([0.5]), -np.log(9.0))
+    assert out[0] == pytest.approx(0.1)
