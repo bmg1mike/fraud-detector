@@ -138,3 +138,66 @@ def test_json_roundtrip(settings, make_txn):
     p.mark_confirmed_fraud(T)
     assert SenderProfile.from_json(p.to_json()) == p
     assert SenderProfile.from_json(SenderProfile.empty("z").to_json()) == SenderProfile.empty("z")
+
+
+def test_remove_spend_decrements_histograms(settings, make_txn):
+    p = SenderProfile.empty("acc-1")
+    t = _apply(p, settings, make_txn, "a", timedelta(hours=1))
+    assert p.hour_hist[11] == 1 and sum(p.dow_hist) == 1
+    p.remove_spend(t)
+    assert sum(p.hour_hist) == 0 and sum(p.dow_hist) == 0
+    assert p.receivers == ["acc-2"]
+
+
+def test_remove_spend_on_pruned_day_is_noop(settings, make_txn):
+    p = SenderProfile.empty("acc-1")
+    old = _apply(p, settings, make_txn, "old", timedelta(days=40))
+    _apply(p, settings, make_txn, "new", timedelta(hours=1))
+    before = SenderProfile.from_json(p.to_json())
+    p.remove_spend(old)
+    assert p == before
+
+
+def test_add_remove_matches_fresh_recompute(settings, make_txn):
+    import random
+
+    rng = random.Random(42)
+    full = SenderProfile.empty("acc-1")
+    kept = SenderProfile.empty("acc-1")
+    for i in range(200):
+        t = make_txn(
+            transaction_id=f"t{i}",
+            timestamp=T - timedelta(minutes=rng.randint(0, 20 * 24 * 60)),
+            amount=Decimal(rng.randint(1, 500000)) / 100,
+            payment_type=rng.choice(["transfer", "card"]),
+        )
+        full.apply_attempt(t, False, settings)
+        if rng.random() < 0.4:
+            full.remove_spend(t)
+        else:
+            kept.apply_attempt(t, False, settings)
+    for pt in (None, "transfer", "card"):
+        a = full.spend_stats(T, 30, pt)
+        b = kept.spend_stats(T, 30, pt)
+        assert a[0] == b[0]
+        assert abs(a[1] - b[1]) < 1e-6 * max(1, abs(b[1]))
+        assert abs(a[2] - b[2]) < 1e-5 * max(1, abs(b[2]))
+    assert full.hour_hist == kept.hour_hist and full.dow_hist == kept.dow_hist
+
+
+def test_daily_boundary(settings, make_txn):
+    p = SenderProfile.empty("acc-1")
+    _apply(p, settings, make_txn, "a", timedelta(days=31))
+    _apply(p, settings, make_txn, "b", timedelta(days=30))
+    _apply(p, settings, make_txn, "c", timedelta(0))
+    assert (T - timedelta(days=31)).date().isoformat() not in p.daily
+    assert (T - timedelta(days=30)).date().isoformat() in p.daily
+
+
+def test_recent_boundary_exactly_48h_kept(settings, make_txn):
+    p = SenderProfile.empty("acc-1")
+    _apply(p, settings, make_txn, "a", timedelta(hours=48))
+    _apply(p, settings, make_txn, "b", timedelta(0))
+    assert [r[3] for r in p.recent] == ["a", "b"]
+    _apply(p, settings, make_txn, "c", timedelta(0) - timedelta(seconds=1))
+    assert [r[3] for r in p.recent] == ["b", "c"]

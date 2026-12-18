@@ -119,9 +119,18 @@ class SenderProfile:
             del self.daily[d]
 
     def remove_spend(self, txn: Transaction) -> None:
+        """Reverse the spend contribution of ``txn`` (daily buckets and histograms).
+
+        No-op if the txn's day has been pruned from ``daily``. ``receivers`` is NOT
+        reversed. Not idempotent: callers (replay ``counted_as_spend`` / Task 16)
+        guarantee it is called at most once per txn.
+        """
         per = self.daily.get(_day(txn.timestamp))
         if per is None:
             return
+        ts = _utc(txn.timestamp)
+        self.hour_hist[ts.hour] = max(0, self.hour_hist[ts.hour] - 1)
+        self.dow_hist[ts.weekday()] = max(0, self.dow_hist[ts.weekday()] - 1)
         x = float(txn.amount)
         for key in (ALL, txn.payment_type):
             b = per.get(key)
