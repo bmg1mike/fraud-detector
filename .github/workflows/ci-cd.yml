@@ -1,0 +1,276 @@
+# CI/CD for the Fraud Detection API.
+#
+# What runs when:
+#   pull request        check (lint, types, unit + integration tests) and image (build + smoke test, not pushed)
+#   push to main        the same, plus: the image is pushed as a candidate (sha-<commit>), the acceptance
+#                       suite runs against that exact digest, and the digest is then tagged `main`
+#   push of tag vX.Y.Z  the same as main, but the tested digest is tagged `X.Y.Z` and `X.Y`
+#
+# Nothing is rebuilt between testing and release: release tags point at the digest the acceptance
+# suite ran against. Deployment is left to the bank's platform, which should pull images by digest.
+#
+# Stack rules: docs/techstack.md §1 (uv only), §6 (image), §7 (CI/CD), §8 (pinned versions).
+# Actions are pinned to full commit SHAs; Dependabot (.github/dependabot.yml) keeps them current.
+
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded pull request runs. Never cancel a main or release run partway through publishing.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_VERSION: "0.13.17" # Keep equal to the uv image tag in deploy/Dockerfile (techstack.md §8).
+  UV_LOCKED: "1" # Every uv command fails if uv.lock is out of date with pyproject.toml.
+  REGISTRY: ghcr.io
+  COMPOSE_FILE: deploy/docker-compose.yml
+
+jobs:
+  detect:
+    name: Detect project stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.stage.outputs.python }}
+      image: ${{ steps.stage.outputs.image }}
+      acceptance: ${{ steps.stage.outputs.acceptance }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The plan builds the project task by task (docs/plan.md). Each job switches itself on once the
+      # files it needs exist, so CI is green from the first commit:
+      #   python      pyproject.toml and uv.lock          (Task 1)
+      #   image       deploy/Dockerfile                    (Task 21)
+      #   acceptance  the Compose file and tests/acceptance (Task 21)
+      - name: Check which parts of the project exist
+        id: stage
+        run: |
+          exists() { for f in "$@"; do [ -e "$f" ] || { echo false; return; }; done; echo true; }
+          {
+            echo "python=$(exists pyproject.toml uv.lock)"
+            echo "image=$(exists pyproject.toml uv.lock deploy/Dockerfile)"
+            echo "acceptance=$(exists pyproject.toml uv.lock deploy/Dockerfile "$COMPOSE_FILE" tests/acceptance)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    name: Lint, type-check and test
+    needs: detect
+    if: needs.detect.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Install dependencies (fails if uv.lock is out of date)
+        run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check --output-format=github .
+      - name: Check formatting
+        run: uv run ruff format --check .
+      - name: Type-check
+        run: uv run mypy src
+      - name: Unit and integration tests
+        # Integration tests start real PostgreSQL and Redis through testcontainers on the runner's Docker.
+        run: >-
+          uv run pytest -m "not acceptance"
+          --cov=fraud --cov-report=term --cov-report=xml
+          --junitxml=junit.xml
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            coverage.xml
+            junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  image:
+    name: Build and smoke-test image
+    needs: detect
+    if: needs.detect.outputs.image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # Pushes the candidate image. Not used on pull requests.
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+    outputs:
+      name: ${{ steps.vars.outputs.name }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Work out the image name
+        id: vars
+        run: echo "name=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GitHub Container Registry
+        if: env.PUSH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.vars.outputs.name }}
+          tags: type=sha,format=long
+          flavor: latest=false
+      - name: Build (pushed as a candidate on main and tags)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: ${{ env.PUSH == 'true' }}
+          load: ${{ env.PUSH != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Build provenance and an SBOM are stored in the registry next to the pushed image.
+          provenance: ${{ env.PUSH == 'true' && 'mode=max' || 'false' }}
+          sbom: ${{ env.PUSH == 'true' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke-test the image
+        env:
+          REF: >-
+            ${{ env.PUSH == 'true'
+                && format('{0}@{1}', steps.vars.outputs.name, steps.build.outputs.digest)
+                || format('{0}:{1}', steps.vars.outputs.name, steps.meta.outputs.version) }}
+        run: |
+          # The image runs as a non-root user (techstack.md §6).
+          uid="$(docker run --rm --entrypoint id "$REF" -u)"
+          if [ "$uid" = "0" ]; then echo "::error::The image runs as root"; exit 1; fi
+          # LightGBM's native library loads, and the package imports (review.md: slim images may lack libgomp1).
+          docker run --rm --entrypoint /app/.venv/bin/python "$REF" \
+            -c "import lightgbm, fraud; print('lightgbm', lightgbm.__version__)"
+      - name: Record the candidate
+        if: env.PUSH == 'true'
+        env:
+          CANDIDATE: ${{ steps.vars.outputs.name }}@${{ steps.build.outputs.digest }}
+        run: |
+          echo "Candidate image: \`$CANDIDATE\`" >> "$GITHUB_STEP_SUMMARY"
+
+  acceptance:
+    name: Acceptance suite
+    needs: [detect, image]
+    if: github.event_name != 'pull_request' && needs.detect.outputs.acceptance == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read # Pulls the candidate image.
+    env:
+      # The Compose file's api service uses `image: ${FRAUD_IMAGE:-fraud-api:local}` (techstack.md §7),
+      # so the stack runs the candidate image instead of building its own.
+      FRAUD_IMAGE: fraud-api:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull the candidate image
+        env:
+          CANDIDATE: ${{ needs.image.outputs.name }}@${{ needs.image.outputs.digest }}
+        run: |
+          docker pull "$CANDIDATE"
+          docker tag "$CANDIDATE" "$FRAUD_IMAGE"
+      - name: Run the acceptance suite
+        # The suite's session fixture starts the stack (`docker compose up -d`, which reads COMPOSE_FILE)
+        # and runs the `fraud` setup commands (docs/plan.md, Task 21).
+        run: uv run pytest tests/acceptance -m acceptance -v
+      - name: Collect stack logs
+        if: failure()
+        run: docker compose logs --no-color --timestamps > compose.log 2>&1 || true
+      - name: Upload stack logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-compose-logs
+          path: compose.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --volumes --remove-orphans || true
+
+  publish:
+    name: Publish release tags
+    # Skipped unless every needed job succeeded, so nothing is published before the acceptance suite exists.
+    needs: [check, image, acceptance]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write # Adds release tags to the tested image.
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Release tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.image.outputs.name }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: latest=false
+      - name: Point the release tags at the tested digest
+        env:
+          SOURCE: ${{ needs.image.outputs.name }}@${{ needs.image.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(--tag "$tag")
+          done <<< "$TAGS"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error::No release tags for $GITHUB_REF"
+            exit 1
+          fi
+          docker buildx imagetools create "${args[@]}" "$SOURCE"
+          {
+            echo "### Published"
+            echo "Digest: \`$SOURCE\`"
+            echo
+            echo "Tags:"
+            while IFS= read -r tag; do [ -n "$tag" ] && echo "- \`$tag\`"; done <<< "$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
