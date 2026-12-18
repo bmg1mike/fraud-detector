@@ -105,3 +105,23 @@ def conn(pg_engine: Any) -> Iterator[Any]:
     with pg_engine.connect() as c:
         yield c
         c.rollback()
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Iterator[str]:
+    """Real Redis (testcontainers). Session scope."""
+    from testcontainers.community.redis import RedisContainer
+
+    with RedisContainer("redis:7") as rc:
+        yield f"redis://{rc.get_container_host_ip()}:{rc.get_exposed_port(6379)}/0"
+
+
+@pytest.fixture
+def redis_client(redis_url: str, settings: Settings) -> Iterator[Any]:
+    """Redis client (generous timeouts) on a flushed database."""
+    from fraud.profiles.store import make_redis
+
+    client = make_redis(redis_url, settings.model_copy(update={"redis_timeout_seconds": 2.0}))
+    client.flushdb()
+    yield client
+    client.close()

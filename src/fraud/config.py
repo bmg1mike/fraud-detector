@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     warmup_min_transactions: int = 10
     warmup_min_days: int = 14
     profile_db_fallback_timeout_ms: int = 30
+    redis_timeout_seconds: float = 0.05
 
     max_model_reasons: int = 3
     config_refresh_seconds: int = 5
