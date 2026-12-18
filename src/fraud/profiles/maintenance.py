@@ -11,12 +11,12 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from fraud.config import Settings
 from fraud.db import repo
-from fraud.domain import Transaction
+from fraud.domain import Outcome, Transaction
 from fraud.profiles.events import AttemptEvent
 from fraud.profiles.profile import SenderProfile
 from fraud.profiles.replay import replay
@@ -57,6 +57,8 @@ def rebuild_profiles(
         store.put_many(profiles)
         for tid in applied:
             repo.mark_profile_applied(conn, tid)
+        # the replay removed the spend of declined/abandoned transactions (flag = authority)
+        repo.mark_spend_removed_after_replay(conn, as_of)
     store.set_ready()
     replayed = set(applied)
     with engine.connect() as conn:
@@ -73,11 +75,7 @@ def rebuild_profiles(
         if tid in replayed:
             continue
         with engine.begin() as conn:
-            st = repo.get_transaction(conn, tid)
-            if st is None:
-                continue
-            _apply(engine, store, settings, st.txn, st.blocked)
-            repo.mark_profile_applied(conn, tid)
+            _reconcile_one(engine, store, settings, conn, tid)
     return len(applied)
 
 
@@ -94,11 +92,7 @@ def reconcile_unapplied(
     for tid in ids:
         try:
             with engine.begin() as conn:
-                st = repo.get_transaction(conn, tid)
-                if st is None:
-                    continue
-                _apply(engine, store, settings, st.txn, st.blocked)
-                repo.mark_profile_applied(conn, tid)
+                _reconcile_one(engine, store, settings, conn, tid)
             ok += 1
         except (ProfileUnavailable, SQLAlchemyError):
             log.exception("reconcile failed for %s", tid)
@@ -106,19 +100,53 @@ def reconcile_unapplied(
     return ReconcileReport(applied=ok, failed=failed)
 
 
+def _reconcile_one(
+    engine: Engine, store: RedisProfileStore, settings: Settings, conn: Connection, tid: str
+) -> None:
+    """Apply one transaction under its row lock (the one ``record_outcome`` takes), so an outcome
+    recorded concurrently is either seen here or sees ``profile_applied`` and removes the spend
+    itself. The ``spend_removed`` flag is the authority: when the outcome is declined/abandoned,
+    the transaction was not blocked and its spend has not been removed, remove it here (after
+    applying the attempt) and record that. Residual window: a crash after the Redis write but
+    before this transaction commits removes twice on the next run (a rebuild repairs it)."""
+    state = repo.lock_state(conn, tid)
+    if state is None:
+        return
+    remove = (
+        state.outcome in (Outcome.DECLINED, Outcome.ABANDONED)
+        and not state.blocked
+        and not state.spend_removed
+    )
+    _apply(engine, store, settings, state.txn, state.blocked, remove_spend=remove)
+    repo.mark_profile_applied(conn, tid)
+    if remove:
+        repo.mark_spend_removed(conn, tid)
+
+
 def _apply(
-    engine: Engine, store: RedisProfileStore, settings: Settings, txn: Transaction, blocked: bool
+    engine: Engine,
+    store: RedisProfileStore,
+    settings: Settings,
+    txn: Transaction,
+    blocked: bool,
+    remove_spend: bool = False,
 ) -> None:
     """Idempotent apply; a missing key is rebuilt from the sender's FULL history (the txn itself
     is excluded from the replay and then applied once, so any age is safe).
 
     Accepted divergences from a full rebuild: (1) ``receivers`` MRU order can differ from a
     rebuild (only matters at the ``receiver_memory`` cap); (2) the txn's OWN outcome event is not
-    replayed, so the spend of a declined txn stays counted until the next rebuild (Task 16
-    follow-up: record_outcome must also run for a txn whose attempt reconcile applied later)."""
+    replayed by the loader; ``remove_spend`` (decided from the ``spend_removed`` flag by the
+    caller) removes it once instead."""
+
+    def mutate(p: SenderProfile) -> None:
+        p.apply_attempt(txn, blocked, settings)
+        if remove_spend:
+            p.remove_spend(txn)
+
     store.update(
         txn.sender_account_id,
-        lambda p: p.apply_attempt(txn, blocked, settings),
+        mutate,
         loader=lambda: replay_sender_from_db(
             engine,
             txn.sender_account_id,

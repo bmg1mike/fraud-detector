@@ -181,10 +181,12 @@ def test_reconcile_failure_does_not_starve_rest(
     conn.commit()
     real = maintenance._apply
 
-    def flaky(engine: Any, store: Any, cfg: Any, txn: Any, blocked: bool) -> None:
+    def flaky(
+        engine: Any, store: Any, cfg: Any, txn: Any, blocked: bool, remove_spend: bool = False
+    ) -> None:
         if txn.transaction_id == "u1":
             raise ProfileUnavailable("boom")
-        real(engine, store, cfg, txn, blocked)
+        real(engine, store, cfg, txn, blocked, remove_spend)
 
     monkeypatch.setattr(maintenance, "_apply", flaky)
     st = RedisProfileStore(redis_client, settings)

@@ -49,6 +49,7 @@ transactions = Table(
     Column("profile_applied", Boolean, nullable=False, server_default=text("false")),
     Column("outcome", Text),
     Column("outcome_at", _TS),
+    Column("spend_removed", Boolean, nullable=False, server_default=text("false")),
     Index("ix_transactions_sender_ts", "sender_account_id", "timestamp"),
     Index("ix_transactions_transaction_id", "transaction_id"),
     Index(

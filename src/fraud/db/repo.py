@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection, and_, false, insert, select, text, update
+from sqlalchemy import Connection, and_, false, insert, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from fraud.audit import AuditRecord, canonical_json
@@ -265,6 +265,73 @@ def mark_profile_applied(conn: Connection, transaction_id: str) -> None:
     )
 
 
+@dataclass(frozen=True)
+class TxnState:
+    """Row state needed to decide profile spend removal (see ``fraud.feedback``)."""
+
+    txn: Transaction
+    blocked: bool
+    outcome: Outcome | None
+    profile_applied: bool
+    spend_removed: bool
+
+
+def lock_state(conn: Connection, transaction_id: str) -> TxnState | None:
+    """Read the transaction row ``FOR UPDATE`` (held until the caller's transaction ends). Outcome
+    recording and reconcile both take this lock, so exactly one of them removes a declined
+    transaction's spend. None for an unknown id."""
+    ts = _timestamp_of(conn, transaction_id)
+    if ts is None:
+        return None
+    row = conn.execute(
+        select(transactions)
+        .where(
+            and_(transactions.c.transaction_id == transaction_id, transactions.c.timestamp == ts)
+        )
+        .with_for_update()
+    ).one_or_none()
+    if row is None:
+        return None
+    return TxnState(
+        txn=_txn_from_row(row),
+        blocked=row.blocked,
+        outcome=Outcome(row.outcome) if row.outcome else None,
+        profile_applied=row.profile_applied,
+        spend_removed=row.spend_removed,
+    )
+
+
+def mark_spend_removed(conn: Connection, transaction_id: str) -> None:
+    ts = _timestamp_of(conn, transaction_id)
+    if ts is None:
+        return
+    conn.execute(
+        update(transactions)
+        .where(
+            transactions.c.transaction_id == transaction_id,
+            transactions.c.timestamp == ts,
+        )
+        .values(spend_removed=True)
+    )
+
+
+def mark_spend_removed_after_replay(conn: Connection, until: datetime) -> int:
+    """After a rebuild: the replay removed the spend of every applied, non-blocked
+    declined/abandoned transaction whose outcome predates ``until``. Record that."""
+    res = conn.execute(
+        update(transactions)
+        .where(
+            transactions.c.outcome.in_(("declined", "abandoned")),
+            transactions.c.blocked == false(),
+            transactions.c.profile_applied == true(),
+            transactions.c.spend_removed == false(),
+            transactions.c.outcome_at < until,
+        )
+        .values(spend_removed=True)
+    )
+    return int(res.rowcount)
+
+
 def insert_label(
     conn: Connection,
     transaction_id: str,
@@ -282,6 +349,25 @@ def insert_label(
             note=note,
         )
     )
+
+
+def has_label(
+    conn: Connection,
+    transaction_id: str,
+    label: Label,
+    reported_by: str,
+    reported_at: datetime,
+    note: str | None,
+) -> bool:
+    """True if this exact label report is already stored (a repeat delivery)."""
+    q = select(fraud_labels.c.id).where(
+        fraud_labels.c.transaction_id == transaction_id,
+        fraud_labels.c.label == label.value,
+        fraud_labels.c.reported_by == reported_by,
+        fraud_labels.c.reported_at == reported_at,
+        fraud_labels.c.note.is_(None) if note is None else fraud_labels.c.note == note,
+    )
+    return conn.execute(q.limit(1)).first() is not None
 
 
 def set_outcome(
@@ -395,13 +481,18 @@ def list_unapplied(conn: Connection, older_than: datetime) -> list[str]:
 __all__ = [
     "AmountOutOfRangeError",
     "StoredTransaction",
+    "TxnState",
     "get_transaction",
+    "has_label",
     "insert_audit",
     "insert_label",
     "insert_scored",
     "insert_unscored",
     "iter_events",
     "list_unapplied",
+    "lock_state",
     "mark_profile_applied",
+    "mark_spend_removed",
+    "mark_spend_removed_after_replay",
     "set_outcome",
 ]

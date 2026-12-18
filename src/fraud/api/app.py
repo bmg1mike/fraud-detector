@@ -23,7 +23,9 @@ from fraud.api.middleware import (
     install_log_context,
     install_uvicorn_log_filter,
 )
+from fraud.api.routes_health import router as health_router
 from fraud.api.routes_score import router as score_router
+from fraud.api.routes_transactions import router as transactions_router
 from fraud.config import Settings
 from fraud.model.scorer import ModelUnavailable
 from fraud.runtime_config import warn_if_no_active_block_rule
@@ -82,6 +84,8 @@ def create_app(
     app.add_middleware(RequestContextMiddleware)
     install_error_handlers(app)
     app.include_router(score_router)
+    app.include_router(transactions_router)
+    app.include_router(health_router)
     return app
 
 

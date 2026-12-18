@@ -63,6 +63,13 @@ class RedisProfileStore:
         self._settings = settings
         self._engine = engine  # when set, a missing key in update() is loaded from the DB
 
+    def ping(self) -> bool:
+        """True if Redis answers (health reporting only; never raises)."""
+        try:
+            return bool(self._r.ping())
+        except redis.RedisError:
+            return False
+
     def is_ready(self) -> bool:
         try:
             return bool(self._r.exists(READY_KEY))
