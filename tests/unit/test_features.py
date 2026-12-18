@@ -1,0 +1,237 @@
+import math
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from fraud.features.definitions import (
+    FEATURE_ORDER,
+    FEATURE_SET_VERSION,
+    FEATURE_SPECS,
+    NO_REASON,
+    compute_features,
+)
+from fraud.profiles.profile import SenderProfile
+
+T = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+
+
+def _profile(settings, make_txn, amounts, *, days_back=1, ptype="transfer", receiver="r0"):
+    p = SenderProfile.empty("acc-1")
+    for i, a in enumerate(amounts):
+        t = make_txn(
+            transaction_id=f"h{i}",
+            timestamp=T - timedelta(days=days_back, minutes=i),
+            amount=Decimal(str(a)),
+            payment_type=ptype,
+            receiver_account_id=receiver,
+        )
+        p.apply_attempt(t, False, settings)
+    return p
+
+
+def _mature(settings, make_txn, amounts):
+    p = _profile(settings, make_txn, amounts, days_back=2)
+    p.n_prior = 50
+    p.first_seen = T - timedelta(days=100)
+    return p
+
+
+def test_feature_set_version():
+    assert FEATURE_SET_VERSION == "fs-1"
+
+
+def test_feature_order_matches_values(settings, make_txn):
+    fv = compute_features(make_txn(timestamp=T), SenderProfile.empty("acc-1"), settings)
+    assert list(fv.values) == list(FEATURE_ORDER)
+    assert FEATURE_ORDER[FEATURE_ORDER.index("hour_rarity") + 1] == "dow_rarity"
+
+
+def test_ratio_and_z(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 100, 100, 300])
+    fv = compute_features(make_txn(timestamp=T, amount=Decimal(1200)), p, settings)
+    assert fv.values["amt_ratio_30d"] == 1200 / 150
+    std = math.sqrt(((50**2) * 3 + 150**2) / 4)
+    assert fv.values["amt_z_30d"] == round((1200 - 150) / std, 6)
+    assert fv.context["ratio_30d"] == "8.0"
+
+
+def test_zero_std_z(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 100, 100, 100])
+    assert (
+        compute_features(make_txn(timestamp=T, amount=Decimal(100)), p, settings).values[
+            "amt_z_30d"
+        ]
+        == 0
+    )
+    assert (
+        compute_features(make_txn(timestamp=T, amount=Decimal(500)), p, settings).values[
+            "amt_z_30d"
+        ]
+        == 50
+    )
+    assert (
+        compute_features(make_txn(timestamp=T, amount=Decimal(1)), p, settings).values["amt_z_30d"]
+        == -50
+    )
+
+
+def test_z_clipped(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 100, 100, 101])
+    v = compute_features(make_txn(timestamp=T, amount=Decimal(10**9)), p, settings).values
+    assert v["amt_z_30d"] == 50
+
+
+def test_spend_features_need_three_records(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 200])
+    v = compute_features(make_txn(timestamp=T), p, settings).values
+    for k in ("amt_ratio_7d", "amt_ratio_30d", "amt_z_30d", "amt_ratio_30d_type", "amt_z_30d_type"):
+        assert v[k] is None
+
+
+def test_type_scoped_features(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 100, 100, 100])
+    v = compute_features(make_txn(timestamp=T, payment_type="card"), p, settings).values
+    assert v["amt_ratio_30d_type"] is None  # no card history
+    v2 = compute_features(make_txn(timestamp=T, amount=Decimal(200)), p, settings).values
+    assert v2["amt_ratio_30d_type"] == 2.0
+
+
+def test_warmup_masks_history_features(settings, make_txn):
+    p = _profile(settings, make_txn, [100, 100, 100], days_back=2)
+    p.first_seen = T - timedelta(days=2)
+    fv = compute_features(make_txn(timestamp=T), p, settings)
+    assert fv.in_warmup is True
+    for spec in FEATURE_SPECS:
+        if spec.history_based:
+            assert fv.values[spec.code] is None, spec.code
+    assert fv.values["cnt_24h"] is not None
+    assert fv.values["n_prior"] == 3
+    assert fv.values["days_since_first_seen"] is not None
+
+
+def test_warmup_ends_on_either_threshold(settings, make_txn):
+    p = SenderProfile.empty("a")
+    p.n_prior = 10
+    p.first_seen = T - timedelta(days=1)
+    assert compute_features(make_txn(timestamp=T), p, settings).in_warmup is False
+    p = SenderProfile.empty("a")
+    p.n_prior = 2
+    p.first_seen = T - timedelta(days=15)
+    assert compute_features(make_txn(timestamp=T), p, settings).in_warmup is False
+
+
+def test_account_age_new_to_system_not_new_account(settings, make_txn):
+    p = _profile(settings, make_txn, [100], days_back=1)
+    fv = compute_features(make_txn(timestamp=T), p, settings)
+    assert fv.in_warmup and fv.values["account_age_days"] is None
+    fv = compute_features(
+        make_txn(timestamp=T, sender_account_opened_at=T - timedelta(days=400)), p, settings
+    )
+    assert abs(fv.values["account_age_days"] - 400) < 0.01
+
+
+def test_secs_since_prev_clamped_and_none(settings, make_txn):
+    fv = compute_features(make_txn(timestamp=T), SenderProfile.empty("a"), settings)
+    assert fv.values["secs_since_prev"] is None
+    p = _profile(settings, make_txn, [100], days_back=0)
+    p.last_ts = T + timedelta(hours=1)
+    assert compute_features(make_txn(timestamp=T), p, settings).values["secs_since_prev"] == 0
+
+
+def test_velocity_and_receivers(settings, make_txn):
+    p = SenderProfile.empty("a")
+    for i, r in enumerate(["x", "y", "x"]):
+        p.apply_attempt(
+            make_txn(
+                transaction_id=f"v{i}",
+                timestamp=T - timedelta(minutes=1 + i),
+                receiver_account_id=r,
+            ),
+            False,
+            settings,
+        )
+    v = compute_features(make_txn(timestamp=T, receiver_account_id="z"), p, settings).values
+    assert v["cnt_10m"] == 3 and v["sum_10m"] == 300.0
+    assert v["distinct_receivers_24h"] == 3
+    assert v["secs_since_prev"] == 60.0
+
+
+def test_rarity_and_new_receiver(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 100, 100, 100])
+    p.hour_hist = [0] * 24
+    p.hour_hist[12] = 3
+    p.hour_hist[3] = 1
+    p.dow_hist = [0] * 7
+    p.dow_hist[T.weekday()] = 1
+    p.dow_hist[0 if T.weekday() else 1] = 3
+    v = compute_features(make_txn(timestamp=T, receiver_account_id="new"), p, settings).values
+    assert v["hour_rarity"] == 0.25
+    assert v["dow_rarity"] == 0.75
+    assert v["new_receiver"] == 1
+    v = compute_features(make_txn(timestamp=T, receiver_account_id="r0"), p, settings).values
+    assert v["new_receiver"] == 0
+
+
+def test_bank_timezone_hour_dow(settings, make_txn):
+    s = settings.model_copy(update={"bank_timezone": "Africa/Lagos"})  # UTC+1
+    t = datetime(2026, 3, 1, 23, 30, tzinfo=UTC)  # Sunday UTC -> Monday 00:30 Lagos
+    v = compute_features(make_txn(timestamp=t), SenderProfile.empty("a"), s).values
+    assert v["hour"] == 0 and v["dow"] == 0
+    v = compute_features(make_txn(timestamp=t), SenderProfile.empty("a"), settings).values
+    assert v["hour"] == 23 and v["dow"] == 6
+
+
+def test_fraud_history(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 100, 100])
+    v = compute_features(make_txn(timestamp=T), p, settings).values
+    assert v["prior_confirmed_fraud"] == 0 and v["days_since_confirmed_fraud"] is None
+    p.mark_confirmed_fraud(T - timedelta(days=10))
+    v = compute_features(make_txn(timestamp=T), p, settings).values
+    assert v["prior_confirmed_fraud"] == 1
+    assert abs(v["days_since_confirmed_fraud"] - 10) < 1e-6
+
+
+def test_payment_type_and_channel_idx(settings, make_txn):
+    v = compute_features(
+        make_txn(timestamp=T, payment_type="card", channel="web"),
+        SenderProfile.empty("a"),
+        settings,
+    ).values
+    assert v["payment_type_idx"] == 1 and v["channel_idx"] == 1
+    v = compute_features(
+        make_txn(timestamp=T, payment_type="zzz", channel=None), SenderProfile.empty("a"), settings
+    ).values
+    assert v["payment_type_idx"] == -1 and v["channel_idx"] == -1
+
+
+def test_every_feature_has_template_or_is_no_reason(settings, make_txn):
+    assert NO_REASON == {
+        "n_prior",
+        "days_since_first_seen",
+        "payment_type_idx",
+        "channel_idx",
+        "hour",
+        "dow",
+    }
+    p = _mature(settings, make_txn, [100, 100, 100, 100])
+    p.mark_confirmed_fraud(T - timedelta(days=3))
+    fv = compute_features(
+        make_txn(timestamp=T, sender_account_opened_at=T - timedelta(days=9)), p, settings
+    )
+    for s in FEATURE_SPECS:
+        if s.code in NO_REASON:
+            assert s.template_up is None and s.template_down is None, s.code
+            continue
+        assert s.template_up or s.template_down, s.code
+        for tpl in (s.template_up, s.template_down):
+            if tpl:
+                tpl.format(**fv.context)
+
+
+def test_reason_codes_unique_and_nonempty():
+    codes = [s.reason_code for s in FEATURE_SPECS]
+    assert all(codes) and len(set(codes)) == len(codes)
+    by = {s.code: s.reason_code for s in FEATURE_SPECS}
+    assert by["amt_ratio_30d"] == "AMOUNT_VS_AVG_30D"
+    assert by["cnt_10m"] == "VELOCITY_10M"
+    assert by["new_receiver"] == "NEW_RECEIVER"
+    assert by["account_age_days"] == "ACCOUNT_AGE"
