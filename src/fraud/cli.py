@@ -8,6 +8,7 @@ from typing import Annotated
 
 import typer
 import yaml
+from redis.exceptions import RedisError
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -122,14 +123,25 @@ def import_history_cmd(
     path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
     caller: str = typer.Option(..., "--caller", help="Caller id recorded on the rows."),
 ) -> None:
-    """Import historical transactions from CSV (unscored), then rebuild profiles."""
+    """Import historical transactions from CSV (unscored), then rebuild profiles.
+
+    Needs the database OWNER role (creates partitions). The closing rebuild rewrites ALL sender
+    profiles: run it in a quiet period. Exit codes: 0 ok; 1 some rows were rejected (the rest
+    imported); 2 the run failed (after a failed run, execute `fraud profiles rebuild`, not
+    `reconcile`)."""
     from fraud.importer import import_history
 
     settings, store, engine = _deps()
     try:
         rep = import_history(engine, store, settings, path, caller)
-    except (ValueError, OSError) as e:
-        typer.echo(f"error: {e}", err=True)
+    except (ValueError, OSError, SQLAlchemyError, RedisError) as e:
+        why = str(e) if isinstance(e, ValueError) else type(e).__name__  # never DB/Redis text
+        typer.echo(f"error: import failed ({why})", err=True)
+        typer.echo(
+            "Some batches may be committed; re-running the same file is safe. "
+            "Run `fraud profiles rebuild` (NOT reconcile) afterwards.",
+            err=True,
+        )
         raise typer.Exit(2) from e
     typer.echo(
         f"inserted={rep.inserted} duplicates={rep.duplicates} rejected={rep.rejected_total} "

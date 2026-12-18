@@ -15,7 +15,10 @@ from typer.testing import CliRunner
 from fraud import cli
 from fraud.db import repo
 from fraud.importer import import_history
+from fraud.pipeline import InvalidTransaction
+from fraud.profiles.maintenance import rebuild_profiles, reconcile_unapplied
 from fraud.training.build import frame_from_bank
+from fraud.validation import MAX_AMOUNT
 
 COLS = [
     "transaction_id", "sender_account_id", "receiver_account_id", "amount", "currency",
@@ -233,4 +236,189 @@ def test_cli_import_history(env: Env, tmp_path: Path, monkeypatch: pytest.Monkey
     res = CliRunner().invoke(cli.app, ["import-history", str(path), "--caller", "ops"])
     assert res.exit_code == 0, res.output
     assert "inserted=2" in res.output
-    assert repo is not None
+
+
+def _dump(env: Env, sender: str) -> str | None:
+    p = env.store.get(sender)
+    return None if p is None else p.to_json()
+
+
+def test_wrong_currency_and_payment_type_rejected(env: Env, tmp_path: Path) -> None:
+    rows = [
+        _row(0, "S-val", 5, currency="USD"),
+        _row(1, "S-val", 5, payment_type="crypto"),
+        _row(2, "S-val", 5),
+    ]
+    rep = _run(env, _write(tmp_path / "h.csv", rows))
+    assert rep.inserted == 1
+    assert dict(rep.rejected) == {
+        1: "invalid fields: currency",
+        2: "invalid fields: payment_type",
+    }
+
+
+def test_max_amount_boundary(env: Env, tmp_path: Path) -> None:
+    rows = [
+        _row(0, "S-max", 5, amount=str(MAX_AMOUNT)),
+        _row(1, "S-max", 5, amount="10000000000000000.00"),
+        _row(2, "S-max", 5, amount="0.00"),
+    ]
+    rep = _run(env, _write(tmp_path / "h.csv", rows))
+    assert rep.inserted == 1 and [n for n, _ in rep.rejected] == [2, 3]
+
+
+def test_api_and_importer_reject_same_fields(env: Env, tmp_path: Path) -> None:
+    bad = [
+        {"currency": "USD"},
+        {"payment_type": "crypto"},
+        {"amount": "10000000000000000.00"},
+        {"amount": "1.234"},
+        {"amount": "0"},
+        {"currency": "USD", "payment_type": "x"},
+    ]
+    rows = [_row(i, "S-par", 5, **kw) for i, kw in enumerate(bad)]
+    rep = _run(env, _write(tmp_path / "h.csv", rows))
+    assert rep.inserted == 0
+    env.clock[0] = T0
+    for (n, why), kw in zip(rep.rejected, bad, strict=True):
+        r = rows[n - 1]
+        try:
+            env.svc.score(
+                _txn(
+                    "api-" + r["transaction_id"],
+                    currency=r["currency"],
+                    payment_type=r["payment_type"],
+                    amount=r["amount"],
+                    ts=T0,
+                ),
+                "c",
+            )
+            api_fields: set[str] = set()
+        except InvalidTransaction as e:
+            api_fields = set(e.field_errors)
+        except Exception:  # Decimal('1.234') etc. still reaches validation
+            raise
+        assert why == "invalid fields: " + ",".join(sorted(api_fields)), kw
+
+
+def test_bom_crlf_and_duplicate_id_in_file(env: Env, tmp_path: Path) -> None:
+    rows = [_row(0, "S-bom", 5), _row(0, "S-bom", 5), _row(1, "S-bom", 5)]
+    path = _write(tmp_path / "h.csv", rows)
+    raw = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    path.write_bytes(b"\xef\xbb\xbf" + raw)
+    rep = _run(env, path)
+    assert rep.inserted == 2 and rep.duplicates == 1 and rep.rejected == []
+
+
+def test_duplicate_header_and_short_rows(env: Env, tmp_path: Path) -> None:
+    p = tmp_path / "d.csv"
+    p.write_text("transaction_id,transaction_id\nx,y\n")
+    with pytest.raises(ValueError, match="duplicate"):
+        _run(env, p)
+    rows = [_row(0, "S-sh", 5), _row(1, "S-sh", 5)]
+    good = _write(tmp_path / "g.csv", rows).read_text().splitlines()
+    cut = good[:2] + [",".join(good[2].split(",")[:3])]  # short row: missing required columns
+    p2 = tmp_path / "s.csv"
+    p2.write_text("\n".join(cut) + "\n")
+    rep = _run(env, p2)
+    assert rep.inserted == 1 and [n for n, _ in rep.rejected] == [2]
+
+
+def _fail_nth_label(monkeypatch: pytest.MonkeyPatch, n: int) -> None:
+    real = repo.insert_label
+    calls = [0]
+
+    def flaky(*a: Any, **k: Any) -> None:
+        calls[0] += 1
+        if calls[0] == n:
+            raise RuntimeError("boom")
+        real(*a, **k)
+
+    monkeypatch.setattr(repo, "insert_label", flaky)
+
+
+def test_failure_in_batch_k_atomic_audited_and_rerun_completes(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = env.settings.model_copy(update={"import_batch_size": 3})
+    rows = [_row(i, "S-fail", 30, label="fraud") for i in range(9)]
+    path = _write(tmp_path / "h.csv", rows)
+    _fail_nth_label(monkeypatch, 5)  # batch 2 (rows 4-6), after its first row was inserted
+    with pytest.raises(RuntimeError):
+        import_history(env.admin, env.store, s, path, "imp-caller", now=T0)
+    q = "SELECT count(*) FROM transactions WHERE sender_account_id='S-fail'"
+    assert _count(env.admin, q) == 3  # batch 1 only: rows and labels together
+    assert (
+        _count(
+            env.admin,
+            "SELECT count(*) FROM fraud_labels l JOIN transactions t USING (transaction_id) "
+            "WHERE t.sender_account_id='S-fail'",
+        )
+        == 3
+    )
+    with env.admin.connect() as c:
+        pl = (
+            c.execute(text("SELECT payload FROM audit_log WHERE kind='history_import_failed'"))
+            .scalars()
+            .one()
+        )
+    assert (
+        pl["error_type"] == "RuntimeError" and pl["inserted"] == 3 and len(pl["file_sha256"]) == 64
+    )
+    monkeypatch.undo()
+    rep = import_history(env.admin, env.store, s, path, "imp-caller", now=T0)
+    assert rep.inserted == 6 and rep.duplicates == 3 and rep.labels == 6
+    assert _count(env.admin, q) == 9
+    p = env.store.get("S-fail")
+    assert p is not None and p.n_prior == 9
+
+
+def test_failed_rebuild_then_reconcile_does_not_corrupt_rebuild(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fraud.importer as imp
+
+    def boom(*a: Any, **k: Any) -> int:
+        raise RuntimeError("redis down")
+
+    rows = [_row(i, "S-rb", 20) for i in range(6)]
+    monkeypatch.setattr(imp, "rebuild_profiles", boom)
+    with pytest.raises(RuntimeError):
+        _run(env, _write(tmp_path / "h.csv", rows))
+    monkeypatch.undo()
+    unapplied = (
+        "SELECT count(*) FROM transactions WHERE sender_account_id='S-rb' AND NOT profile_applied"
+    )
+    assert _count(env.admin, unapplied) == 6
+    asof = T0 + timedelta(days=1)
+    rebuild_profiles(env.admin, env.store, env.settings, asof)
+    alone = _dump(env, "S-rb")
+    assert alone is not None
+    with env.admin.begin() as c:
+        c.execute(
+            text("UPDATE transactions SET profile_applied=false WHERE sender_account_id='S-rb'")
+        )
+    reconcile_unapplied(env.admin, env.store, env.settings, 0)
+    rebuild_profiles(env.admin, env.store, env.settings, asof)
+    assert _dump(env, "S-rb") == alone
+
+
+def test_cli_exit_codes_and_app_role_clean_error(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = _write(tmp_path / "bad.csv", [_row(0, "S-x1", 3, transaction_id="x-bad", amount="-1")])
+    monkeypatch.setattr(cli, "_deps", lambda: (env.settings, env.store, env.admin))
+    r = CliRunner()
+    assert r.invoke(cli.app, ["import-history", str(bad), "--caller", "ops"]).exit_code == 1
+    hdr = tmp_path / "h.csv"
+    hdr.write_text("nope\n1\n")
+    assert r.invoke(cli.app, ["import-history", str(hdr), "--caller", "ops"]).exit_code == 2
+    # app role (no DDL rights): a month without a partition fails cleanly, no traceback
+    monkeypatch.setattr(cli, "_deps", lambda: (env.settings, env.store, env.engine))
+    old = _write(
+        tmp_path / "old.csv",
+        [_row(0, "S-x2", 3, transaction_id="x-old", timestamp="2015-03-04T10:00:00+00:00")],
+    )
+    res = r.invoke(cli.app, ["import-history", str(old), "--caller", "ops"])
+    assert res.exit_code == 2 and "profiles rebuild" in res.output
+    assert "Traceback" not in res.output

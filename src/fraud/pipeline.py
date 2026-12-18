@@ -15,7 +15,6 @@ import logging
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 
 from sqlalchemy import Engine
 
@@ -31,14 +30,11 @@ from fraud.profiles.store import RedisProfileStore, load_profile, replay_sender_
 from fraud.reasons import build_reasons
 from fraud.rules.engine import evaluate_rules
 from fraud.runtime_config import ConfigStore
+from fraud.validation import is_aware, transaction_field_errors
 
 log = logging.getLogger(__name__)
 
 AUDIT_KIND = "scoring"
-
-# NUMERIC(18,2) in the ledger: at most 16 integer digits and 2 decimal places.
-_MAX_AMOUNT = Decimal("9999999999999999.99")
-_CENT = Decimal("0.01")
 
 
 class InvalidTransaction(Exception):
@@ -60,22 +56,6 @@ class TransactionImported(IdempotencyConflict):
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def _is_aware(dt: datetime) -> bool:
-    return dt.tzinfo is not None and dt.utcoffset() is not None
-
-
-def _amount_error(amount: object) -> str | None:
-    if not isinstance(amount, Decimal) or not amount.is_finite():
-        return "must be a finite decimal"
-    if amount <= 0:
-        return "must be greater than 0"
-    if amount > _MAX_AMOUNT:
-        return f"must be at most {_MAX_AMOUNT} (16 integer digits)"
-    if amount != amount.quantize(_CENT):  # safe: |amount| < 1e16 fits the decimal context
-        return "must have at most 2 decimal places"
-    return None
 
 
 class ScoringService:
@@ -207,28 +187,11 @@ class ScoringService:
     # ------------------------------------------------------------------ steps
     def _field_errors(self, txn: Transaction) -> dict[str, str]:
         """Request-shape errors (spec §5.2), checked before anything is read or written."""
-        s = self._settings
-        errors: dict[str, str] = {}
-        for name in ("transaction_id", "sender_account_id", "receiver_account_id"):
-            if not getattr(txn, name):
-                errors[name] = "must not be empty"
-        amount_error = _amount_error(txn.amount)
-        if amount_error is not None:
-            errors["amount"] = amount_error
-        if txn.currency != s.home_currency:
-            errors["currency"] = f"must be the home currency {s.home_currency}"
-        if txn.payment_type not in s.payment_types:
-            errors["payment_type"] = "must be one of " + ", ".join(s.payment_types)
-        if not _is_aware(txn.timestamp):
-            errors["timestamp"] = "must include a timezone"
-        opened = txn.sender_account_opened_at
-        if opened is not None and not _is_aware(opened):
-            errors["sender_account_opened_at"] = "must include a timezone"
-        return errors
+        return transaction_field_errors(txn, self._settings)
 
     def _window_error(self, txn: Transaction) -> dict[str, str]:
         """The arrival-window error for ``timestamp``, if any (a naive one is reported above)."""
-        if not _is_aware(txn.timestamp):
+        if not is_aware(txn.timestamp):
             return {}
         s = self._settings
         now = self._now()

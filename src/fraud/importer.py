@@ -23,6 +23,7 @@ from fraud.db.partitions import ensure_partitions
 from fraud.domain import Label, Outcome, Transaction, payload_hash
 from fraud.profiles.maintenance import rebuild_profiles
 from fraud.profiles.store import RedisProfileStore
+from fraud.validation import transaction_field_errors
 
 log = logging.getLogger(__name__)
 
@@ -59,9 +60,11 @@ class _Row:
     label_at: datetime | None
 
 
-def _parse(n: int, raw: dict[str, str | None], skew_limit: datetime) -> _Row | str:
+def _parse(
+    n: int, raw: dict[str, str | None], skew_limit: datetime, settings: Settings
+) -> _Row | str:
     """A parsed row, or a reason (field names only) why it is invalid."""
-    if None in raw or any(isinstance(v, list) for v in raw.values()):
+    if None in raw or None in raw.values() or any(isinstance(v, list) for v in raw.values()):
         return "wrong number of columns"
     doc = {k: v for k, v in raw.items() if k in ScoreRequest.model_fields and v not in (None, "")}
     try:
@@ -70,7 +73,7 @@ def _parse(n: int, raw: dict[str, str | None], skew_limit: datetime) -> _Row | s
         names = sorted({".".join(str(x) for x in err["loc"]) or "row" for err in e.errors()})
         return "invalid fields: " + ",".join(names)
     txn = req.to_transaction()
-    bad: list[str] = []
+    bad: list[str] = list(transaction_field_errors(txn, settings))  # same checks as the API
     if txn.timestamp > skew_limit:
         bad.append("timestamp")
     outcome = label = label_at = None
@@ -90,13 +93,13 @@ def _parse(n: int, raw: dict[str, str | None], skew_limit: datetime) -> _Row | s
         except ValueError:
             bad.append("label_reported_at")
     if bad:
-        return "invalid fields: " + ",".join(sorted(bad))
+        return "invalid fields: " + ",".join(sorted(set(bad)))
     return _Row(n, txn, outcome, label, label_at)
 
 
-def _write_batch(
-    engine: Engine, batch: list[_Row], caller_id: str, report: ImportReport, cap: int
-) -> None:
+def _write_batch(engine: Engine, batch: list[_Row], caller_id: str, cap: int) -> ImportReport:
+    """One transaction: rows and their labels commit together or not at all. Returns the delta."""
+    d = ImportReport()
     months: set[date] = {r.txn.timestamp.astimezone(UTC).date().replace(day=1) for r in batch}
     with engine.begin() as conn:
         for m in sorted(months):
@@ -105,22 +108,49 @@ def _write_batch(
             digest = payload_hash(r.txn)
             tid = r.txn.transaction_id
             if repo.insert_unscored(conn, r.txn, digest, caller_id, r.outcome):
-                report.inserted += 1
+                d.inserted += 1
             else:
                 stored = repo.get_transaction(conn, tid)
                 if stored is None or stored.payload_hash != digest:
-                    report.rejected_total += 1
-                    if len(report.rejected) < cap:
-                        report.rejected.append(
-                            (r.n, "transaction_id exists with a different payload")
-                        )
+                    d.rejected_total += 1
+                    if len(d.rejected) < cap:
+                        d.rejected.append((r.n, "transaction_id exists with a different payload"))
                     continue
-                report.duplicates += 1
+                d.duplicates += 1  # also when only outcome/label differ: nothing is changed
             if r.label is not None:
                 at = r.label_at or r.txn.timestamp
                 if not repo.has_label(conn, tid, r.label, caller_id, at, None):
                     repo.insert_label(conn, tid, r.label, caller_id, at, None)
-                    report.labels += 1
+                    d.labels += 1
+    return d
+
+
+def _merge(report: ImportReport, d: ImportReport, cap: int) -> None:
+    report.inserted += d.inserted
+    report.duplicates += d.duplicates
+    report.labels += d.labels
+    report.rejected_total += d.rejected_total
+    report.rejected.extend(d.rejected[: max(0, cap - len(report.rejected))])
+
+
+def _audit_run(
+    engine: Engine, kind: str, caller_id: str, sha: str, name: str, rows: int, rep: ImportReport,
+    error: str | None = None,
+) -> None:  # fmt: skip
+    payload: dict[str, Any] = {
+        "caller_id": caller_id,
+        "file_name": name,
+        "file_sha256": sha,
+        "rows": rows,
+        "inserted": rep.inserted,
+        "duplicates": rep.duplicates,
+        "rejected": rep.rejected_total,
+        "labels": rep.labels,
+    }
+    if error is not None:
+        payload["error_type"] = error
+    with engine.begin() as conn:
+        repo.insert_audit(conn, AuditRecord(kind, f"{caller_id}:{sha[:16]}", payload))
 
 
 def import_history(
@@ -136,25 +166,60 @@ def import_history(
     ``label_reported_at``). Invalid rows are reported and skipped; the rest is imported.
     Streams the file in batches (``import_batch_size`` rows per transaction), is idempotent on
     ``transaction_id`` and ends with a profile rebuild. ``engine`` needs the owner role
-    (partition creation). Raises ValueError for an unusable header."""
+    (partition creation). Raises ValueError for an unusable header. Any exception writes a
+    ``history_import_failed`` audit row (error type only) and is re-raised; after a failure run
+    ``fraud profiles rebuild`` (not reconcile). A re-import of an existing id that differs only in
+    outcome/label is a counted duplicate and changes nothing."""
     path = Path(csv_path)
     now = now or datetime.now(UTC)
-    skew_limit = now + timedelta(seconds=settings.max_clock_skew_seconds)
-    cap = settings.import_max_reported_rejections
     sha = _sha256_file(path)
     report = ImportReport()
-    with path.open(newline="", encoding="utf-8") as f:
+    progress = [0]  # data rows read so far
+    try:
+        _run_import(engine, store, settings, path, caller_id, now, sha, report, progress)
+    except Exception as e:
+        try:
+            _audit_run(
+                engine, "history_import_failed", caller_id, sha, path.name, progress[0], report,
+                type(e).__name__,
+            )  # fmt: skip
+        except Exception:
+            log.error(
+                "could not write the import failure audit row", extra={"caller_id": caller_id}
+            )
+        raise
+    return report
+
+
+def _run_import(
+    engine: Engine,
+    store: RedisProfileStore,
+    settings: Settings,
+    path: Path,
+    caller_id: str,
+    now: datetime,
+    sha: str,
+    report: ImportReport,
+    progress: list[int],
+) -> None:
+    skew_limit = now + timedelta(seconds=settings.max_clock_skew_seconds)
+    cap = settings.import_max_reported_rejections
+    with path.open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
-        header = set(reader.fieldnames or [])
+        names = [h.strip() for h in (reader.fieldnames or [])]
+        if len(set(names)) != len(names):
+            raise ValueError("bad header: duplicate column names")
+        reader.fieldnames = names
+        header = set(names)
         missing = sorted(set(REQUIRED) - header)
         unknown = sorted(header - COLUMNS)
         if missing or unknown:
             raise ValueError(f"bad header: missing={missing} unknown={unknown}")
         batch: list[_Row] = []
-        n = 0
         for raw in reader:
-            n += 1
-            parsed = _parse(n, raw, skew_limit)
+            progress[0] += 1
+            n = progress[0]
+            parsed = _parse(n, raw, skew_limit, settings)
             if isinstance(parsed, str):
                 report.rejected_total += 1
                 if len(report.rejected) < cap:
@@ -162,27 +227,15 @@ def import_history(
                 continue
             batch.append(parsed)
             if len(batch) >= settings.import_batch_size:
-                _write_batch(engine, batch, caller_id, report, cap)
+                _merge(report, _write_batch(engine, batch, caller_id, cap), cap)
                 batch = []
         if batch:
-            _write_batch(engine, batch, caller_id, report, cap)
-    payload: dict[str, Any] = {
-        "caller_id": caller_id,
-        "file_name": path.name,
-        "file_sha256": sha,
-        "rows": n,
-        "inserted": report.inserted,
-        "duplicates": report.duplicates,
-        "rejected": report.rejected_total,
-        "labels": report.labels,
-    }
-    with engine.begin() as conn:
-        repo.insert_audit(conn, AuditRecord("history_import", f"{caller_id}:{sha[:16]}", payload))
+            _merge(report, _write_batch(engine, batch, caller_id, cap), cap)
+    _audit_run(engine, "history_import", caller_id, sha, path.name, progress[0], report)
     log.info(
         "history import done",
-        extra={"caller_id": caller_id, "inserted": report.inserted, "rows": n},
+        extra={"caller_id": caller_id, "inserted": report.inserted, "rows": progress[0]},
     )
     report.replayed = rebuild_profiles(
         engine, store, settings, now + timedelta(seconds=settings.max_clock_skew_seconds + 1)
     )
-    return report
