@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from fraud.domain import Decision, Reason
-from fraud.features.definitions import FEATURE_SPECS, NO_REASON, FeatureVector
+from fraud.features.definitions import (
+    BINARY_FEATURES,
+    FEATURE_SPECS,
+    WARMUP_HIDDEN_REASONS,
+    FeatureVector,
+)
 from fraud.rules.engine import FiredRule
 
 _SPECS = {s.code: s for s in FEATURE_SPECS}
@@ -20,7 +25,10 @@ def build_reasons(
 ) -> tuple[Reason, ...]:
     """Top model drivers in the direction of the decision, then active rule reasons.
 
-    ``fired`` must contain only ACTIVE rules (dry-run hits are never explained).
+    ``fired`` must contain only ACTIVE rules (dry-run hits are never explained). A driver is
+    skipped (the next one is used) when its value is missing (masked), when it is history-based
+    or history-depth and the sender is in warm-up, or when it is a 0/1 feature whose value
+    would make its template false.
     """
     up = decision is not Decision.ALLOW
     ranked = sorted(
@@ -32,7 +40,12 @@ def build_reasons(
         if len(reasons) >= max_model_reasons:
             break
         spec = _SPECS.get(feat)
-        if spec is None or feat in NO_REASON or fv.values.get(feat) is None:
+        value = fv.values.get(feat)
+        if spec is None or value is None:
+            continue
+        if fv.in_warmup and feat in WARMUP_HIDDEN_REASONS:
+            continue
+        if feat in BINARY_FEATURES and value != (1.0 if up else 0.0):
             continue
         template = spec.template_up if up else spec.template_down
         if template is None:

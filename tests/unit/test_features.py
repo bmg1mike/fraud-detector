@@ -1,4 +1,5 @@
 import math
+import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -6,7 +7,6 @@ from fraud.features.definitions import (
     FEATURE_ORDER,
     FEATURE_SET_VERSION,
     FEATURE_SPECS,
-    NO_REASON,
     compute_features,
 )
 from fraud.profiles.profile import SenderProfile
@@ -203,28 +203,36 @@ def test_payment_type_and_channel_idx(settings, make_txn):
     assert v["payment_type_idx"] == -1 and v["channel_idx"] == -1
 
 
-def test_every_feature_has_template_or_is_no_reason(settings, make_txn):
-    assert NO_REASON == {
-        "n_prior",
-        "days_since_first_seen",
-        "payment_type_idx",
-        "channel_idx",
-        "hour",
-        "dow",
-    }
+def test_every_feature_has_template(settings, make_txn):
+    """Spec §4.2: every feature MUST have a template (no exemptions): an "up" one for flag/block
+    reasons and a "down" one for allow reasons, each formatting against a fully populated
+    vector's context."""
     p = _mature(settings, make_txn, [100, 100, 100, 100])
     p.mark_confirmed_fraud(T - timedelta(days=3))
     fv = compute_features(
         make_txn(timestamp=T, sender_account_opened_at=T - timedelta(days=9)), p, settings
     )
     for s in FEATURE_SPECS:
-        if s.code in NO_REASON:
-            assert s.template_up is None and s.template_down is None, s.code
-            continue
-        assert s.template_up or s.template_down, s.code
+        assert s.template_up and s.template_down, s.code
         for tpl in (s.template_up, s.template_down):
-            if tpl:
-                tpl.format(**fv.context)
+            msg = tpl.format(**fv.context)
+            assert "{" not in msg, (s.code, msg)
+            names = [c for c in FEATURE_ORDER if "_" in c]  # "amount", "hour" are plain prose
+            assert not any(re.search(rf"\b{n}\b", msg) for n in names), (s.code, msg)
+
+
+def test_new_context_for_depth_and_transaction_templates(settings, make_txn):
+    p = _mature(settings, make_txn, [100, 100, 100, 100])
+    fv = compute_features(make_txn(timestamp=T, channel=None), p, settings)  # Sunday 12:00 UTC
+    ctx = fv.context
+    assert ctx["weekday"] == "Sunday" and ctx["hour"] == "12"
+    assert ctx["channel"] == "not given" and ctx["payment_type"] == "transfer"
+    assert ctx["n_prior"] == str(p.n_prior)
+    assert ctx["days_known"] == f"{fv.values['days_since_first_seen']:.0f}"
+    assert (
+        compute_features(make_txn(timestamp=T, channel="web"), p, settings).context["channel"]
+        == "web"
+    )
 
 
 def test_reason_codes_unique_and_nonempty():

@@ -1,13 +1,15 @@
 import re
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from fraud.domain import Decision
 from fraud.features.definitions import (
+    BINARY_FEATURES,
     FEATURE_ORDER,
     FEATURE_SPECS,
-    NO_REASON,
+    WARMUP_HIDDEN_REASONS,
     FeatureVector,
 )
 from fraud.reasons import build_reasons
@@ -35,14 +37,18 @@ CTX = {
     "distinct_receivers_24h": "5",
     "account_age_days": "2",
     "days_since_fraud": "4",
+    "weekday": "Sunday",
+    "channel": "mobile",
+    "n_prior": "42",
+    "days_known": "120",
 }
 BY_REASON_CODE = {s.reason_code: s.code for s in FEATURE_SPECS}
 
 
-def _fv(**over: float | None) -> FeatureVector:
+def _fv(warmup: bool = False, **over: float | None) -> FeatureVector:
     values: dict[str, float | None] = {k: 1.0 for k in FEATURE_ORDER}
     values.update(over)
-    return FeatureVector(values=values, context=dict(CTX), in_warmup=False)
+    return FeatureVector(values=values, context=dict(CTX), in_warmup=warmup)
 
 
 def _codes(rs):
@@ -69,10 +75,65 @@ def test_masked_feature_never_explained():
     assert _codes(rs) == ["VELOCITY_10M"]
 
 
-def test_no_reason_features_and_missing_templates_skipped():
-    contribs = {"n_prior": 5.0, "hour": 4.0, "payment_type_idx": 3.0}
-    rs = build_reasons(Decision.FLAG, contribs, _fv(), [], 5)
-    assert _codes(rs) == ["RISK_SCORE_HIGH"]
+def test_depth_and_transaction_features_are_explained():
+    """Spec §4.2: every feature has a template (no NO_REASON exemptions, final review I4)."""
+    contribs = {"n_prior": 6.0, "days_since_first_seen": 5.0, "hour": 4.0, "dow": 3.5}
+    contribs |= {"payment_type_idx": 3.0, "channel_idx": 2.0}
+    rs = build_reasons(Decision.FLAG, contribs, _fv(), [], 6)
+    assert [(r.code, r.message) for r in rs] == [
+        ("HISTORY_COUNT", "The sender's payment history (42 earlier payments) raises the risk"),
+        ("HISTORY_AGE", "How long the bank has known this sender (120 days) raises the risk"),
+        ("HOUR_OF_DAY", "The time of day (3:00) raises the risk"),
+        ("DAY_OF_WEEK", "The day of the week (Sunday) raises the risk"),
+        ("PAYMENT_TYPE", "The payment type (transfer) raises the risk"),
+        ("CHANNEL", "The channel (mobile) raises the risk"),
+    ]
+    allow = build_reasons(Decision.ALLOW, {k: -v for k, v in contribs.items()}, _fv(), [], 1)
+    assert [(r.code, r.message) for r in allow] == [
+        ("HISTORY_COUNT", "The sender's payment history (42 earlier payments) lowers the risk")
+    ]
+
+
+def test_history_depth_reasons_hidden_in_warmup():
+    """History-depth values stay visible to the model in warm-up but are never a reason then."""
+    contribs = {"n_prior": 6.0, "days_since_first_seen": 5.0, "hour": 4.0}
+    rs = build_reasons(Decision.FLAG, contribs, _fv(warmup=True), [], 3)
+    assert [r.code for r in rs] == ["HOUR_OF_DAY"]
+    assert {"n_prior", "days_since_first_seen"} <= WARMUP_HIDDEN_REASONS
+
+
+@pytest.mark.parametrize(
+    ("decision", "contrib", "value", "message"),
+    [
+        (Decision.FLAG, 2.0, 1.0, "First payment from this sender to this receiver"),
+        (Decision.FLAG, 2.0, 0.0, None),  # known receiver: "first payment" would be false
+        (Decision.ALLOW, -2.0, 0.0, "Sender has paid this receiver before"),
+        (Decision.ALLOW, -2.0, 1.0, None),  # new receiver: "paid before" would be false
+    ],
+)
+def test_new_receiver_reason_states_only_true_facts(decision, contrib, value, message):
+    rs = build_reasons(decision, {"new_receiver": contrib}, _fv(new_receiver=value), [], 3)
+    model = [r.message for r in rs if r.code == "NEW_RECEIVER"]
+    assert model == ([message] if message else [])
+
+
+@pytest.mark.parametrize(
+    ("decision", "contrib", "value", "message"),
+    [
+        (Decision.BLOCK, 2.0, 1.0, "Sender has a previously confirmed fraud"),
+        (Decision.BLOCK, 2.0, 0.0, None),
+        (Decision.ALLOW, -2.0, 0.0, "No confirmed fraud on this sender"),
+        (Decision.ALLOW, -2.0, 1.0, None),
+    ],
+)
+def test_prior_fraud_reason_states_only_true_facts(decision, contrib, value, message):
+    fv = _fv(prior_confirmed_fraud=value)
+    rs = build_reasons(decision, {"prior_confirmed_fraud": contrib}, fv, [], 3)
+    assert [r.message for r in rs if r.code == "PRIOR_FRAUD"] == ([message] if message else [])
+
+
+def test_binary_features_are_the_zero_one_ones():
+    assert BINARY_FEATURES == {"new_receiver", "prior_confirmed_fraud"}
 
 
 def test_ties_are_deterministic():
@@ -122,10 +183,12 @@ def test_no_raw_feature_names_in_messages():
         st.floats(min_value=-5, max_value=5, allow_nan=False),
     ),
     masked=st.sets(st.sampled_from(FEATURE_ORDER)),
+    binary=st.dictionaries(st.sampled_from(sorted(BINARY_FEATURES)), st.sampled_from([0.0, 1.0])),
+    warmup=st.booleans(),
     k=st.integers(min_value=0, max_value=6),
 )
-def test_reason_codes_subset_of_drivers(decision, contribs, masked, k):
-    fv = _fv(**{m: None for m in masked})
+def test_reason_codes_subset_of_drivers(decision, contribs, masked, binary, warmup, k):
+    fv = _fv(warmup, **{**binary, **{m: None for m in masked}})
     rs = build_reasons(decision, contribs, fv, [], k)
     model = [r for r in rs if r.source == "model"]
     fallbacks = {"NO_RISK_INDICATORS", "RISK_SCORE_HIGH"}
@@ -133,7 +196,9 @@ def test_reason_codes_subset_of_drivers(decision, contribs, masked, k):
     assert len(drivers) <= k
     for r in drivers:
         feat = BY_REASON_CODE[r.code]
-        assert feat not in NO_REASON
         assert fv.values[feat] is not None
         c = contribs[feat]
         assert c < 0 if decision is Decision.ALLOW else c > 0
+        assert not (warmup and feat in WARMUP_HIDDEN_REASONS)
+        if feat in BINARY_FEATURES:  # the template's statement is true
+            assert fv.values[feat] == (0.0 if decision is Decision.ALLOW else 1.0)

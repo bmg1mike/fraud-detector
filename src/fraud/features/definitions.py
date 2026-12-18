@@ -18,6 +18,7 @@ FEATURE_SET_VERSION = "fs-1"
 CHANNELS = ("mobile", "web", "branch", "pos", "atm", "other")
 MIN_SPEND_RECORDS = 3
 Z_CLIP = 50.0
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
 @dataclass(frozen=True)
@@ -46,10 +47,30 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
         up="Payment amount of {amount} is unusually large",
         down="Payment amount of {amount} is small",
     ),
-    _s("payment_type_idx", "PAYMENT_TYPE"),
-    _s("channel_idx", "CHANNEL"),
-    _s("hour", "HOUR_OF_DAY"),
-    _s("dow", "DAY_OF_WEEK"),
+    _s(
+        "payment_type_idx",
+        "PAYMENT_TYPE",
+        up="The payment type ({payment_type}) raises the risk",
+        down="The payment type ({payment_type}) lowers the risk",
+    ),
+    _s(
+        "channel_idx",
+        "CHANNEL",
+        up="The channel ({channel}) raises the risk",
+        down="The channel ({channel}) lowers the risk",
+    ),
+    _s(
+        "hour",
+        "HOUR_OF_DAY",
+        up="The time of day ({hour}:00) raises the risk",
+        down="The time of day ({hour}:00) lowers the risk",
+    ),
+    _s(
+        "dow",
+        "DAY_OF_WEEK",
+        up="The day of the week ({weekday}) raises the risk",
+        down="The day of the week ({weekday}) lowers the risk",
+    ),
     _s(
         "amt_ratio_7d",
         "AMOUNT_VS_AVG_7D",
@@ -135,8 +156,18 @@ FEATURE_SPECS: tuple[FeatureSpec, ...] = (
         up="{distinct_receivers_24h} different receivers in the last 24 hours",
         down="Few different receivers in the last 24 hours",
     ),
-    _s("n_prior", "HISTORY_COUNT"),
-    _s("days_since_first_seen", "HISTORY_AGE"),
+    _s(
+        "n_prior",
+        "HISTORY_COUNT",
+        up="The sender's payment history ({n_prior} earlier payments) raises the risk",
+        down="The sender's payment history ({n_prior} earlier payments) lowers the risk",
+    ),
+    _s(
+        "days_since_first_seen",
+        "HISTORY_AGE",
+        up="How long the bank has known this sender ({days_known} days) raises the risk",
+        down="How long the bank has known this sender ({days_known} days) lowers the risk",
+    ),
     _s(
         "account_age_days",
         "ACCOUNT_AGE",
@@ -188,13 +219,19 @@ CONTEXT_KEYS: frozenset[str] = frozenset(
         "avg_30d_type", "ratio_30d_type", "z_30d_type",
         "cnt_10m", "sum_10m", "cnt_1h", "sum_1h", "cnt_24h", "sum_24h",
         "secs_since_prev", "distinct_receivers_24h", "account_age_days", "days_since_fraud",
+        "weekday", "channel", "n_prior", "days_known",
     }
 )  # fmt: skip
 
-# Features that must never be surfaced as an API reason.
-NO_REASON: frozenset[str] = frozenset(
-    {"n_prior", "days_since_first_seen", "payment_type_idx", "channel_idx", "hour", "dow"}
+# History-depth features: visible to the model in warm-up (unlike the masked history-based
+# ones), but, like them, never a reason while the sender is in warm-up (spec §4.2).
+HISTORY_DEPTH: frozenset[str] = frozenset({"n_prior", "days_since_first_seen"})
+WARMUP_HIDDEN_REASONS: frozenset[str] = frozenset(
+    {s.code for s in FEATURE_SPECS if s.history_based} | HISTORY_DEPTH
 )
+# 0/1 features: their templates state a fact ("first payment to this receiver"), so the "up"
+# template is used only for 1 and the "down" template only for 0 (never a false statement).
+BINARY_FEATURES: frozenset[str] = frozenset({"new_receiver", "prior_confirmed_fraud"})
 
 
 @dataclass(frozen=True)
@@ -252,7 +289,9 @@ def compute_features(txn: Transaction, profile: SenderProfile, settings: Setting
     ctx: dict[str, str] = {
         "amount": format_amount(txn.amount, cur),
         "payment_type": txn.payment_type,
+        "channel": txn.channel or "not given",
         "hour": str(local.hour),
+        "weekday": _WEEKDAYS[local.weekday()],
     }
 
     # transaction
@@ -298,10 +337,12 @@ def compute_features(txn: Transaction, profile: SenderProfile, settings: Setting
     v["distinct_receivers_24h"] = float(len(recv))
     ctx["distinct_receivers_24h"] = str(len(recv))
 
-    # history depth (visible in warm-up, never a reason)
+    # history depth (visible in warm-up; never a reason in warm-up)
     v["n_prior"] = float(profile.n_prior)
     dsf = hist_days if profile.first_seen is not None else None
     v["days_since_first_seen"] = dsf
+    ctx["n_prior"] = str(profile.n_prior)
+    ctx["days_known"] = _fmt(dsf, 0)
 
     # account
     if txn.sender_account_opened_at is not None:
