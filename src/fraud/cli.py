@@ -130,7 +130,8 @@ def _train_and_register(
 
 def _engine() -> tuple[Settings, Engine]:
     settings = Settings()
-    return settings, create_engine(settings.database_url)
+    # hide_parameters: a database error never echoes bound values (amounts, account ids)
+    return settings, create_engine(settings.database_url, hide_parameters=True)
 
 
 def _deps() -> tuple[Settings, RedisProfileStore, Engine]:
@@ -574,11 +575,13 @@ def db_ensure_partitions(
 # ---------------------------------------------------------------- audit (read-only)
 
 
-def _audit_rows(engine: Engine, kinds: list[str], entity: str | None) -> list[AuditRow]:
+def _audit_rows(
+    engine: Engine, kinds: list[str], entity: str | None, limit: int | None = None
+) -> list[AuditRow]:
     from fraud.db.repo import list_audit
 
     with engine.connect() as conn:
-        return list_audit(conn, kinds, entity)
+        return list_audit(conn, kinds, entity, limit)
 
 
 @audit_app.command("show")
@@ -605,8 +608,8 @@ def audit_list(
     """Print audit rows of the given kinds (e.g. config_change, model_activated), oldest first,
     one JSON object per line."""
     _, engine = _engine()
-    rows = _governed(lambda: _audit_rows(engine, kind, entity))
-    for r in rows[-limit:]:
+    rows = _governed(lambda: _audit_rows(engine, kind, entity, limit))
+    for r in rows:
         doc = {"id": r.id, "kind": r.kind, "entity_id": r.entity_id, "payload": r.payload}
         typer.echo(json.dumps(doc, sort_keys=True, separators=(",", ":")))
 
@@ -641,3 +644,14 @@ def audit_replay(
     typer.echo(json.dumps(report.to_json(), indent=2, sort_keys=True))
     if not report.ok:
         raise typer.Exit(1)
+
+
+def main() -> None:
+    """The ``fraud`` console script (also the scheduled ``fraud profiles reconcile``): JSON
+    logging with redaction, on stderr (stdout carries the command output), then the CLI."""
+    import os
+
+    from fraud.logging_config import configure_logging
+
+    configure_logging(os.environ.get("FRAUD_LOG_LEVEL", "INFO"), stderr=True)
+    app()

@@ -102,28 +102,34 @@ class JsonFormatter(logging.Formatter):
 
 
 class _StdoutHandler(logging.StreamHandler):  # type: ignore[type-arg]
-    """Writes to the CURRENT sys.stdout (so capture and redirection keep working)."""
+    """Writes to the CURRENT sys.stdout, or sys.stderr (so capture and redirection keep
+    working)."""
 
-    def __init__(self) -> None:
-        super().__init__(sys.stdout)
+    def __init__(self, to_stderr: bool = False) -> None:
+        self.to_stderr = to_stderr
+        super().__init__(sys.stderr if to_stderr else sys.stdout)
 
     @property
     def stream(self) -> Any:
-        return sys.stdout
+        return sys.stderr if self.to_stderr else sys.stdout
 
     @stream.setter
     def stream(self, _value: Any) -> None:
         pass
 
 
-def configure_logging(level: str = "INFO") -> None:
-    """Install the JSON handler on the root logger (idempotent); route uvicorn through it."""
+def configure_logging(level: str = "INFO", *, stderr: bool = False) -> None:
+    """Install the JSON handler on the root logger (idempotent); route uvicorn through it.
+    ``stderr``: log to stderr (the admin CLI, whose stdout carries command output)."""
     from fraud.api.middleware import install_log_context, install_uvicorn_log_filter
 
     install_log_context()
     root = logging.getLogger()
-    if not any(getattr(h, _MARK, False) for h in root.handlers):
-        h = _StdoutHandler()
+    mine = [h for h in root.handlers if getattr(h, _MARK, False)]
+    if not any(getattr(h, "to_stderr", False) is stderr for h in mine):
+        for old in mine:
+            root.removeHandler(old)
+        h = _StdoutHandler(to_stderr=stderr)
         h.setFormatter(JsonFormatter())
         h.addFilter(RedactionFilter())
         setattr(h, _MARK, True)

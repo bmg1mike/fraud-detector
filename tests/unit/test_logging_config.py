@@ -161,3 +161,48 @@ def test_uvicorn_access_log_is_off_after_configure() -> None:
         assert logging.getLogger("uvicorn.error").hasHandlers() is True
     finally:
         reset_logging()
+
+
+def test_cli_engine_hides_bound_parameters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admin CLI database errors must not echo bound values (amounts, account ids) into error
+    output or logs, like the API engine (final review (e))."""
+    from fraud.cli import _engine
+
+    monkeypatch.setenv("FRAUD_DATABASE_URL", "postgresql+psycopg://u:p@127.0.0.1:1/db")
+    monkeypatch.setenv("FRAUD_REDIS_URL", "redis://127.0.0.1:1/0")
+    monkeypatch.setenv("FRAUD_MODEL_DIR", "/nonexistent-models")
+    monkeypatch.setenv("FRAUD_HOME_CURRENCY", "NGN")
+    _, engine = _engine()  # no connection is made
+    try:
+        assert engine.hide_parameters is True
+    finally:
+        engine.dispose()
+
+
+def test_cli_main_logs_json_to_stderr_keeping_stdout_for_output(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The `fraud` entry point (and so the scheduled `fraud profiles reconcile`) configures the
+    JSON logging with its redaction; logs go to stderr because stdout carries command output."""
+    import fraud.cli as cli
+
+    def fake_app() -> None:
+        logging.getLogger("fraud.profiles.maintenance").warning(
+            "reconcile item failed", extra={"transaction_id": "t-9", "amount": "250.00"}
+        )
+        print('{"applied": 0}')
+
+    monkeypatch.setenv("FRAUD_LOG_LEVEL", "INFO")
+    monkeypatch.setattr(cli, "app", fake_app)
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        cli.main()
+        out, err = capsys.readouterr()
+    finally:
+        reset_logging()
+    assert list(root.handlers) == before
+    assert out.strip() == '{"applied": 0}'
+    rec = json.loads(err.strip().splitlines()[-1])
+    assert rec["msg"] == "reconcile item failed" and rec["transaction_id"] == "t-9"
+    assert "amount" not in rec and "250.00" not in err

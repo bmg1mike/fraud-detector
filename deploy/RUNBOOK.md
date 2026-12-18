@@ -297,6 +297,8 @@ The bank's retention policy is not yet supplied (spec §14). Until it is: keep e
 
 - Logs are JSON on stdout, one line per event, with `request_id`. They carry **IDs only**: no
   amounts, no request bodies, no keys; exception **messages** are never logged (type + frames only).
+  The admin CLI (including the scheduled `fraud profiles reconcile`) writes the same JSON logs to
+  **stderr** (its stdout is command output) and its database errors never echo bound values.
 - The per-request `scored` line carries `transaction_id`, `sender_account_id`, `decision` and
   `score`. **Together these are sensitive** (they say which account's payment was blocked): restrict
   log access to the operations team, keep log retention within the bank's policy, and never ship

@@ -662,23 +662,28 @@ class AuditRow:
 
 
 def list_audit(
-    conn: Connection, kinds: Sequence[str], entity_id: str | None = None
+    conn: Connection,
+    kinds: Sequence[str],
+    entity_id: str | None = None,
+    limit: int | None = None,
 ) -> list[AuditRow]:
-    """Audit rows of the given kinds (optionally of one entity), oldest first."""
-    q = (
-        select(
-            audit_log.c.id,
-            audit_log.c.kind,
-            audit_log.c.entity_id,
-            audit_log.c.payload,
-            audit_log.c.content_hash,
-        )
-        .where(audit_log.c.kind.in_(list(kinds)))
-        .order_by(audit_log.c.id)
-    )
+    """Audit rows of the given kinds (optionally of one entity), oldest first. With ``limit``,
+    only the newest ``limit`` rows are read (ORDER BY id DESC LIMIT in SQL)."""
+    q = select(
+        audit_log.c.id,
+        audit_log.c.kind,
+        audit_log.c.entity_id,
+        audit_log.c.payload,
+        audit_log.c.content_hash,
+    ).where(audit_log.c.kind.in_(list(kinds)))
     if entity_id is not None:
         q = q.where(audit_log.c.entity_id == entity_id)
-    return [AuditRow(int(r[0]), r[1], r[2], dict(r[3]), r[4]) for r in conn.execute(q)]
+    if limit is None:
+        q = q.order_by(audit_log.c.id)
+    else:
+        q = q.order_by(audit_log.c.id.desc()).limit(limit)
+    rows = [AuditRow(int(r[0]), r[1], r[2], dict(r[3]), r[4]) for r in conn.execute(q)]
+    return rows if limit is None else rows[::-1]
 
 
 __all__ = [

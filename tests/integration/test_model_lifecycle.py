@@ -303,6 +303,30 @@ def test_rollback_restores_blocking_mode(lc: LC) -> None:
     assert rb["model_can_block"] is False and rb["thresholds"] == {"flag": 40, "block": 80}
 
 
+def test_rollback_of_an_activation_without_recorded_blocking_mode_turns_blocking_off(
+    lc: LC,
+) -> None:
+    """An activation row written before ``previous_model_can_block`` was recorded: the rollback
+    cannot know the earlier mode, so it fails safe with model blocking OFF (final review (a))."""
+    _go_live(lc)
+    t2 = _promote(lc, lc.v2, T0 + DAY)
+    _promote(lc, lc.v3, t2 + DAY)
+    lc.config.publish({"model_can_block": True}, "bank", "blocking enabled for v3")
+    assert lc.current().model_can_block is True
+    with lc.engine.begin() as c:  # test-only: make the v3 activation row an old-format one
+        c.execute(
+            text(
+                "UPDATE audit_log SET payload = payload - 'previous_model_can_block' "
+                "WHERE id = (SELECT max(id) FROM audit_log WHERE kind = 'model_activated')"
+            )
+        )
+    assert "previous_model_can_block" not in lc.audit(("model_activated",))[-1][2]
+    assert rollback(lc.engine, lc.config, "ops", reason="v3 over-blocks") == lc.v2
+    cfg = lc.current()
+    assert cfg.active_model_version == lc.v2 and cfg.model_can_block is False
+    assert lc.audit(("model_rolled_back",))[-1][2]["model_can_block"] is False
+
+
 def test_rollback_after_rollback_and_new_activation_restores_first(lc: LC) -> None:
     """v1 -> v2 -> rollback -> v3 -> rollback: back to v1 with v1's (tuned) thresholds."""
     _go_live(lc)

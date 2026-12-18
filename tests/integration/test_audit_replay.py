@@ -204,3 +204,27 @@ def test_audit_replay_uses_the_recorded_max_model_reasons(env: Env, cli: Any) ->
     rep = replay_decision(env.admin, env.settings, tid, rescore=False, training=False)
     assert rep is not None and rep.checks["reasons"] is True
     assert rep.checks["content_hash"] is False  # the edit above is visible, as it should be
+
+
+def test_audit_list_limits_in_sql(env: Env, cli: Any) -> None:
+    """`fraud audit list --limit N` fetches only the newest N rows (ORDER BY id DESC LIMIT in
+    SQL, final review (b)), printed oldest first."""
+    from sqlalchemy import Engine, event
+
+    ids = _score_history(env, "LM", 3)
+    seen: list[str] = []
+
+    def capture(_c: Any, _cur: Any, statement: str, *_: Any) -> None:
+        if "FROM audit_log" in statement:
+            seen.append(" ".join(statement.split()))
+
+    event.listen(Engine, "before_cursor_execute", capture)
+    try:
+        res = cli("audit", "list", "--kind", "scoring", "--limit", "2")
+    finally:
+        event.remove(Engine, "before_cursor_execute", capture)
+    assert res.exit_code == 0, res.output
+    lines = [json.loads(x) for x in res.stdout.splitlines() if x.strip()]
+    assert [x["entity_id"] for x in lines] == ids[-2:]
+    assert lines[0]["id"] < lines[1]["id"]
+    assert len(seen) == 1 and "ORDER BY audit_log.id DESC" in seen[0] and "LIMIT" in seen[0]

@@ -553,8 +553,8 @@ def rollback(
             "block_threshold": int(th["block"]),
         }
         previous_block = top.payload.get("previous_model_can_block")
-        if isinstance(previous_block, bool):
-            changes["model_can_block"] = previous_block
+        # an activation row written before the mode was recorded: fail safe, blocking OFF
+        changes["model_can_block"] = previous_block if isinstance(previous_block, bool) else False
         new = config.publish(changes, by, reason, conn=conn, _governed=True)
         _update_model(
             conn, bad_rec, {"status": RETIRED}, "model_retired", by, reason,
