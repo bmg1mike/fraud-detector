@@ -1,0 +1,181 @@
+# Fraud Detection API: local and CI stack (docs/techstack.md §5, §7).
+#
+# This is NOT a production deployment. Production needs (RUNBOOK.md, "Deployment requirements"):
+# highly available PostgreSQL and Redis, encryption at rest, TLS to both, secrets from the bank's
+# vault, mTLS/TLS at the ingress and a network policy that keeps /metrics internal.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build           # postgres, redis, migrate, api, reconcile
+#   docker compose -f deploy/docker-compose.yml run --rm cli --help      # admin CLI (owner role)
+#   docker compose -f deploy/docker-compose.yml --profile monitoring up -d prometheus
+#
+# Credentials come from the environment (or deploy/.env, which is git-ignored; see .env.example).
+# The defaults below are DEVELOPMENT-ONLY values, public in this repository: never use them for
+# anything but a throwaway local or CI stack. Database passwords are embedded in URLs, so keep
+# them URL-safe (letters, digits, '-', '_').
+#
+# No database or Redis port is published to the host. The API port is bound to 127.0.0.1 only.
+
+name: fraud
+
+x-app-image: &app-image
+  # CI sets FRAUD_IMAGE to the candidate image (already on the runner), so nothing is built there.
+  image: ${FRAUD_IMAGE:-fraud-api:local}
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+
+x-app-env: &app-env
+  FRAUD_REDIS_URL: redis://redis:6379/0
+  FRAUD_MODEL_DIR: /models
+  # PLACEHOLDER (spec §14, owner decision): the bank's home currency. NGN matches the examples.
+  FRAUD_HOME_CURRENCY: ${FRAUD_HOME_CURRENCY:-NGN}
+  # PLACEHOLDER (review M15, owner decision): the bank's time zone for hour/day features.
+  FRAUD_BANK_TIMEZONE: ${FRAUD_BANK_TIMEZONE:-UTC}
+  FRAUD_LOG_LEVEL: ${FRAUD_LOG_LEVEL:-INFO}
+
+x-owner-db: &owner-db
+  # The database OWNER role: migrations, partitions, imports, model lifecycle and config changes.
+  FRAUD_DATABASE_URL: postgresql+psycopg://fraud_owner:${FRAUD_DB_OWNER_PASSWORD:-owner-dev-only-NOT-FOR-PRODUCTION}@postgres:5432/fraud
+
+x-app-db: &app-db
+  # The least-privilege service role created by migration 0001 (INSERT+SELECT only on audit_log).
+  FRAUD_DATABASE_URL: postgresql+psycopg://fraud_app:${FRAUD_APP_DB_PASSWORD:-app-dev-only-NOT-FOR-PRODUCTION}@postgres:5432/fraud
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: fraud
+      POSTGRES_USER: fraud_owner
+      POSTGRES_PASSWORD: ${FRAUD_DB_OWNER_PASSWORD:-owner-dev-only-NOT-FOR-PRODUCTION}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fraud_owner -d fraud"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    # Profiles have no TTL and must never be evicted (ruling R3): noeviction. AOF keeps the
+    # profiles:ready marker across restarts; after a data loss the API falls back to Postgres
+    # until `fraud profiles rebuild` runs (RUNBOOK.md).
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  migrate:
+    <<: *app-image
+    # One-shot: `alembic upgrade head` as the owner. Migration 0001 creates the fraud_app role
+    # with FRAUD_APP_DB_PASSWORD (NOLOGIN if unset).
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: *owner-db
+      FRAUD_APP_DB_PASSWORD: ${FRAUD_APP_DB_PASSWORD:-app-dev-only-NOT-FOR-PRODUCTION}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true  # the image's HEALTHCHECK probes the API port
+    restart: "no"
+
+  api:
+    <<: *app-image
+    environment:
+      <<: [*app-env, *app-db]
+      # /metrics requires this bearer token. It shares the API port, so the ingress must also
+      # not route /metrics (RUNBOOK.md, "Monitoring").
+      FRAUD_METRICS_TOKEN: ${FRAUD_METRICS_TOKEN:-metrics-dev-only-NOT-FOR-PRODUCTION}
+    ports:
+      - "127.0.0.1:${FRAUD_API_PORT:-8000}:8000"
+    volumes:
+      - models:/models:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      start_period: 20s
+      retries: 5
+    restart: unless-stopped
+
+  reconcile:
+    <<: *app-image
+    # Cron-style sidecar: applies profile updates that failed after a committed decision
+    # (spec NFR-4). In production run `fraud profiles reconcile` from the platform scheduler
+    # every minute instead (RUNBOOK.md, "Scheduled jobs").
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        while true; do
+        fraud profiles reconcile || echo "reconcile failed (exit $$?)" >&2;
+        sleep 60;
+        done
+    init: true
+    healthcheck:
+      disable: true
+    environment:
+      <<: [*app-env, *app-db]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  cli:
+    <<: *app-image
+    # Admin CLI with the OWNER role, sharing the API's model volume (read-write here):
+    #   docker compose -f deploy/docker-compose.yml run --rm cli models list
+    profiles: ["admin"]
+    entrypoint: ["fraud"]
+    command: ["--help"]
+    healthcheck:
+      disable: true
+    environment:
+      <<: [*app-env, *owner-db]
+    volumes:
+      - models:/models
+
+  prometheus:
+    # Scrapes /metrics with the bearer token and loads deploy/alerts.yml.
+    image: prom/prometheus:v3.5.0
+    profiles: ["monitoring"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+    configs:
+      - source: metrics_token
+        target: /etc/prometheus/metrics_token
+    ports:
+      - "127.0.0.1:${FRAUD_PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      - api
+
+configs:
+  metrics_token:
+    content: ${FRAUD_METRICS_TOKEN:-metrics-dev-only-NOT-FOR-PRODUCTION}
+
+volumes:
+  pgdata:
+  redisdata:
+  models:

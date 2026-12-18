@@ -147,3 +147,17 @@ def test_no_sensitive_words_interpolated_into_log_messages() -> None:
             if bad.search(head):
                 offenders.append(f"{path}: {head[:80]!r}")
     assert not offenders, offenders
+
+
+def test_uvicorn_access_log_is_off_after_configure() -> None:
+    """The app logs one structured access line per request (fraud.access, with request id and
+    route template; /metrics at DEBUG). uvicorn's own access line would duplicate it with the raw
+    path and client address, so configure_logging switches it off (uvicorn only writes access
+    lines while the uvicorn.access logger has handlers)."""
+    try:
+        configure_logging("INFO")
+        access = logging.getLogger("uvicorn.access")
+        assert access.hasHandlers() is False
+        assert logging.getLogger("uvicorn.error").hasHandlers() is True
+    finally:
+        reset_logging()

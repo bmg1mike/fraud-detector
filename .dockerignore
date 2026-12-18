@@ -1,0 +1,34 @@
+# Only pyproject.toml, uv.lock, src/, migrations/, alembic.ini and config/ are needed in the image.
+.git
+.github
+.venv
+.superpowers
+.mypy_cache
+.ruff_cache
+.pytest_cache
+.hypothesis
+**/__pycache__
+**/*.pyc
+.coverage
+coverage.xml
+junit.xml
+htmlcov
+dist
+*.egg-info
+.DS_Store
+
+# Data, models and secrets never go into an image.
+data
+models
+.env
+**/.env
+*.pem
+*.key
+
+# Not needed at runtime.
+docs
+tests
+scripts
+deploy
+README.md
+AGENTS.md

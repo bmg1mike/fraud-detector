@@ -16,6 +16,7 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from fraud.config import Settings
+from fraud.db.repo import AuditRow
 from fraud.profiles.maintenance import rebuild_profiles, reconcile_unapplied
 from fraud.profiles.store import RedisProfileStore, make_redis
 from fraud.runtime_config import ConfigStore
@@ -43,6 +44,12 @@ models_app = typer.Typer(
 app.add_typer(models_app, name="models")
 db_app = typer.Typer(no_args_is_help=True, help="Database maintenance (needs the OWNER role).")
 app.add_typer(db_app, name="db")
+audit_app = typer.Typer(
+    no_args_is_help=True,
+    help="Audit log: read records and reconstruct decisions (read-only). The output holds "
+    "account ids and amounts: treat it as sensitive.",
+)
+app.add_typer(audit_app, name="audit")
 
 
 @app.command("train")
@@ -140,6 +147,25 @@ def profiles_rebuild() -> None:
     settings, store, engine = _deps()
     n = rebuild_profiles(engine, store, settings, datetime.now(UTC))
     typer.echo(f"rebuilt profiles from {n} transactions")
+
+
+@profiles_app.command("show")
+def profiles_show(sender: str = typer.Argument(..., help="Sender account id.")) -> None:
+    """Print a sender's profile from Redis as JSON (sensitive: amounts and receiver ids).
+
+    Exit codes: 0 shown; 1 Redis has no profile for the sender; 2 Redis unavailable."""
+    from fraud.profiles.store import ProfileUnavailable
+
+    _, store, _ = _deps()
+    try:
+        profile = store.get(sender)
+    except ProfileUnavailable as e:
+        typer.echo("error: redis unavailable", err=True)
+        raise typer.Exit(2) from e
+    if profile is None:
+        typer.echo(f"no profile for {sender!r} in redis", err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(json.loads(profile.to_json()), indent=2, sort_keys=True))
 
 
 @profiles_app.command("reconcile")
@@ -542,3 +568,75 @@ def db_ensure_partitions(
         typer.echo(f"error: database error ({type(e).__name__})", err=True)
         raise typer.Exit(1) from e
     typer.echo(f"partitions ensured: {', '.join(names)}")
+
+
+# ---------------------------------------------------------------- audit (read-only)
+
+
+def _audit_rows(engine: Engine, kinds: list[str], entity: str | None) -> list[AuditRow]:
+    from fraud.db.repo import list_audit
+
+    with engine.connect() as conn:
+        return list_audit(conn, kinds, entity)
+
+
+@audit_app.command("show")
+def audit_show(transaction_id: str = typer.Argument(...)) -> None:
+    """Print a transaction's scoring audit record as JSON. Exit 1 if there is none."""
+    from fraud.pipeline import AUDIT_KIND
+
+    _, engine = _engine()
+    rows = _governed(lambda: _audit_rows(engine, [AUDIT_KIND], transaction_id))
+    if not rows:
+        typer.echo(f"error: no scoring audit record for {transaction_id!r}", err=True)
+        raise typer.Exit(1)
+    r = rows[-1]
+    doc = {"id": r.id, "kind": r.kind, "entity_id": r.entity_id, "content_hash": r.content_hash}
+    typer.echo(json.dumps({**doc, "payload": r.payload}, indent=2, sort_keys=True))
+
+
+@audit_app.command("list")
+def audit_list(
+    kind: Annotated[list[str], typer.Option("--kind", help="Audit kind (repeatable).")],
+    entity: Annotated[str | None, typer.Option("--entity", help="Only this entity id.")] = None,
+    limit: int = typer.Option(50, "--limit", min=1, help="The most recent N rows."),
+) -> None:
+    """Print audit rows of the given kinds (e.g. config_change, model_activated), oldest first,
+    one JSON object per line."""
+    _, engine = _engine()
+    rows = _governed(lambda: _audit_rows(engine, kind, entity))
+    for r in rows[-limit:]:
+        doc = {"id": r.id, "kind": r.kind, "entity_id": r.entity_id, "payload": r.payload}
+        typer.echo(json.dumps(doc, sort_keys=True, separators=(",", ":")))
+
+
+@audit_app.command("replay")
+def audit_replay(
+    transaction_id: str = typer.Argument(...),
+    rescore: bool = typer.Option(
+        True, "--rescore/--no-rescore", help="Re-score the recorded features with the model."
+    ),
+    training: bool = typer.Option(
+        True,
+        "--training/--no-training",
+        help="Compare with the training pipeline's point-in-time features (acceptance 7).",
+    ),
+) -> None:
+    """Reconstruct a decision from its audit record and check it (spec §13 acceptance 9).
+
+    Prints a JSON report. Exit codes: 0 every check passed (unchecked ones are null);
+    1 a check failed; 2 no scoring audit record for the transaction."""
+    from fraud.audit_replay import replay_decision
+
+    settings, engine = _engine()
+    report = _governed(
+        lambda: replay_decision(
+            engine, settings, transaction_id, rescore=rescore, training=training
+        )
+    )
+    if report is None:
+        typer.echo(f"error: no scoring audit record for {transaction_id!r}", err=True)
+        raise typer.Exit(2)
+    typer.echo(json.dumps(report.to_json(), indent=2, sort_keys=True))
+    if not report.ok:
+        raise typer.Exit(1)

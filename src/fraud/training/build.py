@@ -15,7 +15,7 @@ import pandas as pd
 from sqlalchemy import Engine, select
 
 from fraud.config import Settings
-from fraud.db.repo import iter_events
+from fraud.db.repo import get_transaction, iter_events
 from fraud.db.tables import fraud_labels
 from fraud.domain import Label, Outcome, Transaction
 from fraud.features.definitions import FEATURE_ORDER, compute_features
@@ -144,3 +144,38 @@ def frame_from_bank(engine: Engine, settings: Settings, until: datetime) -> Trai
             y.append(0)
             stats["n_assumed_legit"] += 1
     return rows.frame(keep, y, stats)
+
+
+def point_in_time_features(
+    engine: Engine, settings: Settings, transaction_id: str
+) -> dict[str, float | None] | None:
+    """The feature row the training pipeline computes for one stored transaction.
+
+    Same path as ``frame_from_bank``: the sender's ledger events (attempts, outcomes, labels) are
+    replayed through the shared profile logic and the row is recorded from the profile *before*
+    the transaction is applied. Masked/missing features are ``None``. ``None`` if the transaction
+    is unknown. Used by ``fraud audit replay`` to check training/serving parity (acceptance 7).
+    """
+    with engine.connect() as conn:
+        stored = get_transaction(conn, transaction_id)
+        if stored is None:
+            return None
+        txn = stored.txn
+        rows = _Rows(settings)
+
+        def on_attempt(ev: AttemptEvent, profile: SenderProfile) -> None:
+            if ev.txn.transaction_id == transaction_id and not rows.rows:
+                rows.record(ev.txn, profile)
+
+        events = iter_events(
+            conn,
+            sender_account_id=txn.sender_account_id,
+            until=txn.timestamp + timedelta(microseconds=1),
+        )
+        replay(events, settings, on_attempt=on_attempt)
+    if not rows.rows:
+        return None
+    return {
+        c: None if np.isnan(v) else float(v)
+        for c, v in zip(FEATURE_ORDER, rows.rows[0], strict=True)
+    }

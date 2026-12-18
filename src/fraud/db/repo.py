@@ -653,6 +653,7 @@ class AuditRow:
     kind: str
     entity_id: str
     payload: dict[str, Any]
+    content_hash: str = ""
 
 
 def list_audit(
@@ -660,13 +661,19 @@ def list_audit(
 ) -> list[AuditRow]:
     """Audit rows of the given kinds (optionally of one entity), oldest first."""
     q = (
-        select(audit_log.c.id, audit_log.c.kind, audit_log.c.entity_id, audit_log.c.payload)
+        select(
+            audit_log.c.id,
+            audit_log.c.kind,
+            audit_log.c.entity_id,
+            audit_log.c.payload,
+            audit_log.c.content_hash,
+        )
         .where(audit_log.c.kind.in_(list(kinds)))
         .order_by(audit_log.c.id)
     )
     if entity_id is not None:
         q = q.where(audit_log.c.entity_id == entity_id)
-    return [AuditRow(int(r[0]), r[1], r[2], dict(r[3])) for r in conn.execute(q)]
+    return [AuditRow(int(r[0]), r[1], r[2], dict(r[3]), r[4]) for r in conn.execute(q)]
 
 
 __all__ = [

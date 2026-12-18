@@ -1,0 +1,276 @@
+# Prometheus alert rules for the Fraud Detection API (spec NFR-8; metric names: src/fraud/metrics.py).
+#
+# THRESHOLDS ARE PLACEHOLDERS. Every number marked "PLACEHOLDER" is a starting value for the bank to
+# confirm (spec §14: peak TPS, flag/block rate targets, availability target). The latency limits are
+# spec NFR-1 (p95 <= 50 ms, p99 <= 100 ms, measured inside the service).
+#
+# Notes:
+# - The registry is per process and the API runs ONE uvicorn worker per container, so `sum(...)`
+#   across instances is correct.
+# - Admin CLI runs (reconcile, import) are separate short-lived processes; their counters are not
+#   scraped. Profile drift is therefore watched through the API's `fraud_unapplied_backlog` gauge.
+# - tests/unit/test_alerts_file.py checks that this file parses and that every fraud_* metric and
+#   label used here exists in src/fraud/metrics.py.
+groups:
+  - name: fraud-api-availability
+    rules:
+      - alert: FraudApiDown
+        expr: up{job="fraud-api"} == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Prometheus cannot scrape a fraud API instance"
+          description: "{{ $labels.instance }} has not answered /metrics for 2 minutes."
+
+      - alert: FraudApiNotReady
+        # Readiness = database + active model (ruling R8). Counts the load balancer's / kubelet's
+        # failed readiness probes as seen by the API itself.
+        expr: sum by (instance) (increase(fraud_requests_total{endpoint="/health/ready", status="503"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Fraud API instance is not ready (database or active model unavailable)"
+          description: "{{ $labels.instance }} has answered /health/ready with 503 for 5 minutes. Check the database and `fraud models list`."
+
+      - alert: FraudScoringUnavailable
+        # 503 from the score endpoint: profile store and DB fallback both failed, model missing,
+        # or overload shedding. Callers are applying their fail-open/fail-closed fallback.
+        expr: |
+          sum(rate(fraud_requests_total{endpoint="/v1/transactions/score", status="503"}[5m]))
+            / sum(rate(fraud_requests_total{endpoint="/v1/transactions/score"}[5m])) > 0.001
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "More than 0.1% of scoring requests return 503 (PLACEHOLDER threshold)"
+          description: "Scoring cannot run reliably. See RUNBOOK.md 'Redis outage' and 'Database outage'."
+
+      - alert: FraudHigh5xxRate
+        expr: |
+          sum(rate(fraud_requests_total{status=~"5..", endpoint!~"/health/.*|/healthz|/readyz|/metrics"}[5m]))
+            / sum(rate(fraud_requests_total{endpoint!~"/health/.*|/healthz|/readyz|/metrics"}[5m])) > 0.01
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "More than 1% of API requests fail with 5xx (PLACEHOLDER threshold)"
+          description: "Server errors on the API. Logs carry the request_id and error type only."
+
+  - name: fraud-api-latency
+    rules:
+      - alert: FraudScoreLatencyP95High
+        # NFR-1: p95 <= 50 ms measured inside the service (whole scoring call).
+        expr: histogram_quantile(0.95, sum by (le) (rate(fraud_score_latency_seconds_bucket[5m]))) > 0.05
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "Scoring p95 latency above 50 ms (NFR-1)"
+          description: "p95 is {{ $value | humanizeDuration }}. Check fraud_stage_seconds by stage and fraud_db_pool_in_use."
+
+      - alert: FraudScoreLatencyP99High
+        # NFR-1: p99 <= 100 ms.
+        expr: histogram_quantile(0.99, sum by (le) (rate(fraud_score_latency_seconds_bucket[5m]))) > 0.1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Scoring p99 latency above 100 ms (NFR-1)"
+          description: "p99 is {{ $value | humanizeDuration }}."
+
+      - alert: FraudDbPoolSaturated
+        # Pool size 10 + overflow 10 = 20 connections per instance (FRAUD_DB_POOL_SIZE/MAX_OVERFLOW).
+        expr: max by (instance) (fraud_db_pool_in_use) >= 18
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Database pool almost exhausted (>= 18 of 20; PLACEHOLDER)"
+          description: "Requests beyond the pool are shed with 503 'overloaded'. Scale out or investigate slow queries."
+
+  - name: fraud-profiles
+    rules:
+      - alert: FraudUnappliedBacklogHigh
+        # Transactions whose profile update never landed (older than 60 s). `fraud profiles
+        # reconcile` (every minute) should keep this near zero.
+        expr: max(fraud_unapplied_backlog) > 100
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "Profile update backlog above 100 transactions (PLACEHOLDER threshold)"
+          description: "Check that the reconcile job runs and Redis is reachable. RUNBOOK.md 'Reconcile'."
+
+      - alert: FraudBacklogCheckFailing
+        expr: max(fraud_unapplied_check_failed) == 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The unapplied-backlog query is failing; the backlog gauge is stale"
+          description: "The API could not run its backlog COUNT for 10 minutes."
+
+      - alert: FraudProfileUpdateFailures
+        # Review H9: profile updates that failed after a committed decision (scoring, feedback or
+        # outcome); left for reconcile.
+        expr: sum by (source) (increase(fraud_profile_update_failures_total[10m])) > 0
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Profile updates are failing ({{ $labels.source }})"
+          description: "Decisions are committed but profiles lag. Usually Redis trouble; reconcile repairs them."
+
+      - alert: FraudProfileDbFallbackHigh
+        # Redis unreachable or not ready (profiles:ready missing): profiles come from Postgres.
+        expr: |
+          sum(rate(fraud_profile_fallback_total[5m]))
+            / sum(rate(fraud_profile_source_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "More than 5% of profile loads use the database fallback (PLACEHOLDER threshold)"
+          description: "Redis is down, slow, or was emptied. After Redis recovers with data loss run `fraud profiles rebuild` (RUNBOOK.md)."
+
+      - alert: FraudProfileUnavailable
+        expr: sum(rate(fraud_profile_source_total{source="unavailable"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Profile load failed in Redis AND the database fallback"
+          description: "Scoring returns 503 for these requests (spec §4 step 3)."
+
+  - name: fraud-protection
+    rules:
+      - alert: FraudRateLimiterFailOpen
+        # Ruling R8: the per-caller rate limiter fails OPEN when Redis is unavailable.
+        expr: sum(rate(fraud_fail_open_total{component="rate_limiter"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Rate limiting is not enforced (limiter failing open)"
+          description: "Redis is unavailable to the limiter; callers are not rate limited."
+
+      - alert: FraudAuthFailuresSpike
+        # Failed authentication is not rate limited in the app; the ingress/WAF must do it.
+        expr: sum(rate(fraud_auth_failures_total[5m])) > 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "More than 1 failed authentication per second (PLACEHOLDER threshold)"
+          description: "Possible key guessing or a misconfigured caller. Check ingress logs."
+
+  - name: fraud-model
+    rules:
+      - alert: FraudActiveModelLoadFailure
+        expr: sum(increase(fraud_model_load_failures_total{role="active"}[5m])) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "The ACTIVE model failed to load"
+          description: "Scoring fails closed (503) for that version. Check the model volume and `fraud models show`."
+
+      - alert: FraudShadowModelLoadFailure
+        expr: sum(increase(fraud_model_load_failures_total{role="shadow"}[15m])) > 0
+        for: 0m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The shadow model failed to load (decisions are unaffected)"
+          description: "The shadow comparison collects no data while this persists."
+
+      - alert: FraudShadowDisagreementHigh
+        expr: |
+          sum(rate(fraud_shadow_disagreement_total[1h]))
+            / sum(rate(fraud_shadow_scored_total[1h])) > 0.05
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "Shadow and active decisions disagree on more than 5% of payments (PLACEHOLDER)"
+          description: "Review with `fraud models compare VERSION` before approving."
+
+  - name: fraud-decision-mix
+    rules:
+      - alert: FraudFlagRateAboveTarget
+        # Spec §4.1 target <= 1% flagged: PLACEHOLDER for the bank to confirm (spec §14).
+        expr: |
+          sum(rate(fraud_decisions_total{decision="flag"}[1h]))
+            / sum(rate(fraud_decisions_total[1h])) > 0.01
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Flag rate above the 1% target (PLACEHOLDER target)"
+          description: "Crying-wolf risk: review thresholds (`fraud config set-thresholds`) and rules."
+
+      - alert: FraudBlockRateAboveTarget
+        # Spec §4.1 target <= 0.1% blocked: PLACEHOLDER for the bank to confirm (spec §14).
+        expr: |
+          sum(rate(fraud_decisions_total{decision="block"}[1h]))
+            / sum(rate(fraud_decisions_total[1h])) > 0.001
+        for: 1h
+        labels:
+          severity: page
+        annotations:
+          summary: "Block rate above the 0.1% target (PLACEHOLDER target)"
+          description: "Genuine payments may be blocked. Check rule hits (fraud_rule_hits_total) and the active model."
+
+      - alert: FraudFlagRateDrift
+        # Sudden shift in decision mix (NFR-8): last hour vs the 7-day rate, up or down 2x.
+        expr: |
+          (
+            sum(rate(fraud_decisions_total{decision="flag"}[1h])) / sum(rate(fraud_decisions_total[1h]))
+          )
+          / (
+            sum(rate(fraud_decisions_total{decision="flag"}[7d])) / sum(rate(fraud_decisions_total[7d]))
+          ) > 2
+          or
+          (
+            sum(rate(fraud_decisions_total{decision="flag"}[1h])) / sum(rate(fraud_decisions_total[1h]))
+          )
+          / (
+            sum(rate(fraud_decisions_total{decision="flag"}[7d])) / sum(rate(fraud_decisions_total[7d]))
+          ) < 0.5
+        for: 30m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Flag rate moved more than 2x against its 7-day level (PLACEHOLDER factor)"
+          description: "A model, rule or traffic change shifted the decision mix."
+
+      - alert: FraudBlockRateDrift
+        expr: |
+          (
+            sum(rate(fraud_decisions_total{decision="block"}[1h])) / sum(rate(fraud_decisions_total[1h]))
+          )
+          / (
+            sum(rate(fraud_decisions_total{decision="block"}[7d])) / sum(rate(fraud_decisions_total[7d]))
+          ) > 2
+        for: 30m
+        labels:
+          severity: page
+        annotations:
+          summary: "Block rate more than 2x its 7-day level (PLACEHOLDER factor)"
+          description: "A rule or model change may be blocking genuine payments."
+
+      - alert: FraudScoreDistributionDrift
+        # Mean model score, last hour vs 7 days (review Low: score drift).
+        expr: |
+          abs(
+            (sum(rate(fraud_score_sum[1h])) / sum(rate(fraud_score_count[1h])))
+            - (sum(rate(fraud_score_sum[7d])) / sum(rate(fraud_score_count[7d])))
+          ) > 10
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "Mean model score moved by more than 10 points vs 7 days (PLACEHOLDER)"
+          description: "Input data drift or a model change. Compare fraud_score_bucket over time."

@@ -129,10 +129,16 @@ def configure_logging(level: str = "INFO") -> None:
         setattr(h, _MARK, True)
         root.addHandler(h)
     root.setLevel(level.upper())
-    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+    for name in ("uvicorn", "uvicorn.error"):
         lg = logging.getLogger(name)
         lg.handlers = []
         lg.propagate = True
+    # uvicorn writes access lines only while uvicorn.access has handlers. The app's middleware
+    # already logs every request (fraud.access: request id, route template, /metrics at DEBUG),
+    # so uvicorn's duplicate line (raw path, client address) is switched off.
+    access = logging.getLogger("uvicorn.access")
+    access.handlers = []
+    access.propagate = False
     install_uvicorn_log_filter()
 
 

@@ -1,0 +1,37 @@
+# Rules for the ACCEPTANCE SUITE ONLY (tests/acceptance). The values are TEST VALUES chosen so the
+# suite can trigger each rule; they are NOT the bank's limits (spec §8, §14) and must never be
+# loaded into a real deployment. Production starts from config/rules.default.yaml (all dry_run) and
+# activates rules with values signed off by the bank (RUNBOOK.md, "Go-live gate").
+rules:
+  - rule_id: AMOUNT_LIMIT_TRANSFER
+    description: Single payment above the acceptance-test limit
+    conditions:
+      - {feature: amount, op: gt, value: 1000000}  # test value
+    action: block
+    mode: active
+    reason: "Payment amount of {amount} exceeds the single-transfer limit"
+
+  - rule_id: VELOCITY_10M
+    description: Burst of payments in 10 minutes
+    conditions:
+      - {feature: cnt_10m, op: gte, value: 5}  # test value
+    action: flag
+    mode: active
+    reason: "{cnt_10m} payments from this sender in the last 10 minutes"
+
+  - rule_id: NEW_ACCOUNT_LARGE
+    description: Large payment from a newly opened account
+    conditions:
+      - {feature: account_age_days, op: lt, value: 7}  # test value
+      - {feature: amount, op: gt, value: 200000}  # test value
+    action: flag
+    mode: active
+    reason: "Sender account opened {account_age_days} days ago and amount is {amount}"
+
+  - rule_id: RECENT_CONFIRMED_FRAUD
+    description: Recent confirmed fraud on sender
+    conditions:
+      - {feature: days_since_confirmed_fraud, op: lte, value: 90}  # test value
+    action: block
+    mode: active
+    reason: "Confirmed fraud on this sender {days_since_fraud} days ago"
