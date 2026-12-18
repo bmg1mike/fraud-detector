@@ -178,7 +178,8 @@ def replay_sender_from_db(
     """Replay ALL of the sender's history (events before ``until``) from Postgres.
 
     ``exclude_txn`` drops that transaction's attempt and outcome events (not fraud labels, which
-    are per sender), so the caller can then apply it exactly once, whatever its age."""
+    are per sender), so the caller can then apply it exactly once, whatever its age. Its own
+    outcome is not replayed and ``receivers`` MRU order may differ from a rebuild (accepted)."""
     ms = settings.profile_db_fallback_timeout_ms if timeout_ms is None else timeout_ms
     with engine.begin() as conn:
         conn.execute(text(f"SET LOCAL statement_timeout = {int(ms)}"))

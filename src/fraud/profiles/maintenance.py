@@ -110,8 +110,12 @@ def _apply(
     engine: Engine, store: RedisProfileStore, settings: Settings, txn: Transaction, blocked: bool
 ) -> None:
     """Idempotent apply; a missing key is rebuilt from the sender's FULL history (the txn itself
-    is excluded from the replay and then applied once, so any age is safe; its own outcome event
-    is not replayed)."""
+    is excluded from the replay and then applied once, so any age is safe).
+
+    Accepted divergences from a full rebuild: (1) ``receivers`` MRU order can differ from a
+    rebuild (only matters at the ``receiver_memory`` cap); (2) the txn's OWN outcome event is not
+    replayed, so the spend of a declined txn stays counted until the next rebuild (Task 16
+    follow-up: record_outcome must also run for a txn whose attempt reconcile applied later)."""
     store.update(
         txn.sender_account_id,
         lambda p: p.apply_attempt(txn, blocked, settings),

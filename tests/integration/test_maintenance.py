@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import Connection, text
 from typer.testing import CliRunner
 
+from fraud import cli
 from fraud.cli import app
 from fraud.config import Settings
 from fraud.db import repo
@@ -215,3 +216,24 @@ def test_reconcile_old_txn_after_eviction_no_double_count(
     rebuild_profiles(pg_engine, st, settings, T0 + timedelta(days=60))
     want = st.get("S1")
     assert want is not None and got.to_json() == want.to_json()
+
+
+def _fake_deps(monkeypatch: pytest.MonkeyPatch, report: Any, settings: Settings) -> None:
+    monkeypatch.setattr(cli, "_deps", lambda: (settings, object(), object()))
+    monkeypatch.setattr(cli, "reconcile_unapplied", lambda *a, **k: report)
+
+
+def test_cli_reconcile_success(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
+    _fake_deps(monkeypatch, maintenance.ReconcileReport(applied=3, failed=0), settings)
+    res = CliRunner().invoke(app, ["profiles", "reconcile"])
+    assert res.exit_code == 0
+    assert "applied=3" in res.output and "failed=0" in res.output
+
+
+def test_cli_reconcile_failure_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    _fake_deps(monkeypatch, maintenance.ReconcileReport(applied=2, failed=1), settings)
+    res = CliRunner().invoke(app, ["profiles", "reconcile"])
+    assert res.exit_code == 1
+    assert "applied=2" in res.output and "failed=1" in res.output

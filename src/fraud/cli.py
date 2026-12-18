@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import typer
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 
 from fraud.config import Settings
 from fraud.profiles.maintenance import rebuild_profiles, reconcile_unapplied
@@ -16,19 +16,20 @@ profiles_app = typer.Typer(no_args_is_help=True, help="Sender profile maintenanc
 app.add_typer(profiles_app, name="profiles")
 
 
-def _deps() -> tuple[Settings, RedisProfileStore, object]:
+def _deps() -> tuple[Settings, RedisProfileStore, Engine]:
     settings = Settings()
     # maintenance jobs are not on the hot path: allow slower Redis calls
     slow = settings.model_copy(update={"redis_timeout_seconds": 5.0})
-    store = RedisProfileStore(make_redis(settings.redis_url, slow), settings)
-    return settings, store, create_engine(settings.database_url)
+    engine = create_engine(settings.database_url)
+    store = RedisProfileStore(make_redis(settings.redis_url, slow), settings, engine)
+    return settings, store, engine
 
 
 @profiles_app.command("rebuild")
 def profiles_rebuild() -> None:
     """Rebuild all profiles in Redis from the full Postgres history."""
     settings, store, engine = _deps()
-    n = rebuild_profiles(engine, store, settings, datetime.now(UTC))  # type: ignore[arg-type]
+    n = rebuild_profiles(engine, store, settings, datetime.now(UTC))
     typer.echo(f"rebuilt profiles from {n} transactions")
 
 
@@ -38,5 +39,7 @@ def profiles_reconcile(
 ) -> None:
     """Apply transactions whose profile update was never recorded."""
     settings, store, engine = _deps()
-    n = reconcile_unapplied(engine, store, settings, older_than_seconds)  # type: ignore[arg-type]
-    typer.echo(f"reconciled {n} transactions")
+    report = reconcile_unapplied(engine, store, settings, older_than_seconds)
+    typer.echo(f"applied={report.applied} failed={report.failed}")
+    if report.failed > 0:
+        raise typer.Exit(1)
