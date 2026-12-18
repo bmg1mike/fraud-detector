@@ -28,10 +28,12 @@ HISTORY_REASON_CODES = {s.reason_code for s in FEATURE_SPECS if s.history_based}
 FEATURE_BY_REASON = {s.reason_code: s.code for s in FEATURE_SPECS}
 FALLBACK_REASONS = {"NO_RISK_INDICATORS", "RISK_SCORE_HIGH"}
 RULE_LIMIT_AMOUNT = "2000000.00"  # above AMOUNT_LIMIT_TRANSFER in rules.acceptance.yaml
-# "Expected load" is not known yet (spec §14: peak TPS). One API container runs ONE uvicorn worker;
-# capacity scales by adding containers. The default here is a load one worker can carry.
-LOAD_REQUESTS = int(os.environ.get("FRAUD_ACCEPTANCE_LOAD_REQUESTS", "1000"))
-LOAD_CONCURRENCY = int(os.environ.get("FRAUD_ACCEPTANCE_LOAD_CONCURRENCY", "4"))
+# PLACEHOLDER load level (spec §14: the bank's peak TPS is not known yet). One API container runs
+# ONE uvicorn worker and capacity scales by replicas, so this is a per-worker load one worker is
+# known to carry within NFR-1 (README "Load test results"), not the expected production load.
+# Override with FRAUD_ACCEPTANCE_LOAD_REQUESTS / FRAUD_ACCEPTANCE_LOAD_CONCURRENCY.
+LOAD_REQUESTS = int(os.environ.get("FRAUD_ACCEPTANCE_LOAD_REQUESTS", "1000"))  # PLACEHOLDER §14
+LOAD_CONCURRENCY = int(os.environ.get("FRAUD_ACCEPTANCE_LOAD_CONCURRENCY", "4"))  # PLACEHOLDER §14
 UNAVAILABLE_MAX_SECONDS = float(os.environ.get("FRAUD_ACCEPTANCE_UNAVAILABLE_MAX_SECONDS", "3"))
 
 

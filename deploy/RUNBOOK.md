@@ -104,7 +104,7 @@ Run in order. Every mutating command needs `--by NAME --reason TEXT` (recorded i
 8. **Provisional model** (spec §9, review B1/B2):
    ```bash
    docker compose run --rm -v /secure/data:/data:ro cli \
-     train --source sparkov --data /data/fraudTrain.csv /data/fraudTest.csv
+     train --source sparkov --data /data/fraudTrain.csv --data /data/fraudTest.csv
    fraud models show fraud-gbt-YYYY.MM.N      # PR-AUC, recall@FPR, per payment type, thresholds
    fraud models shadow   fraud-gbt-YYYY.MM.N --by ops.name   --reason "provisional model"
    fraud models approve  fraud-gbt-YYYY.MM.N --by risk.owner --reason "sign-off ref …"
@@ -123,7 +123,7 @@ Run in order. Every mutating command needs `--by NAME --reason TEXT` (recorded i
    activation installs the model's recommended thresholds; change them with
    `fraud config set-thresholds --flag N --block M --by … --reason …`. Changes reach every API
    container within `FRAUD_CONFIG_REFRESH_SECONDS` (5 s), with no restart.
-10. Check `curl /health/ready` → 200, then point callers at the service.
+10. Check `curl -s localhost:8000/health/ready` → 200, then point callers at the service.
 
 ## 4. Turning on model blocking
 
@@ -144,7 +144,7 @@ register → **shadow** → **approve** → **activate**, each audited; never ed
 fraud models list
 fraud models shadow V  --by … --reason …     # scored alongside the active model, logged only
 fraud models compare V --days 14             # disagreement, PR-AUC/recall on labelled payments
-fraud models approve V --by <risk owner> --reason …
+fraud models approve V --by risk.owner --reason …  # the risk owner, not the preparer
 fraud models activate V --by … --reason …    # refused until shadow_period_days (14) have passed
 fraud models retire V --by … --reason …      # candidate/shadow only
 ```
@@ -280,8 +280,11 @@ The bank's retention policy is not yet supplied (spec §14). Until it is: keep e
 - **Secrets** from the bank's vault (DB passwords, metrics token); caller keys are shown once.
 - **Ingress/WAF:** throttle failed authentication (the app does not rate-limit failed auth), block
   `/metrics` and `/docs`, cap request size.
-- **Retention policy**, **peak TPS** sizing (one worker serves roughly 100–130 scoring requests/s on a
-  laptop; measure on the bank's hardware with `scripts/loadtest.py`).
+- **Retention policy**, and **replica count sized from the bank's real peak TPS** (spec §14, still
+  unknown). One API container = one uvicorn worker (§1); on a laptop it met NFR-1 at ≤ 4 concurrent
+  requests and carried about 110–136 scoring requests/s, and did **not** meet it at 10+ concurrent
+  requests. Measure on the bank's hardware with `scripts/loadtest.py`, then set the replica count so
+  each worker stays within the concurrency at which NFR-1 holds.
 
 ## 15. Local development notes
 
@@ -289,6 +292,10 @@ The bank's retention policy is not yet supplied (spec §14). Until it is: keep e
 - `uv` only (`uv sync`, `uv run …`); uv 0.13.17 is pinned in the Dockerfile and CI.
 - Acceptance suite: `uv run pytest tests/acceptance -m acceptance` (starts this stack; see
   `tests/acceptance/_stack.py` for options). Load test: `scripts/loadtest.py --help`.
+- Acceptance #1's load level — 1000 requests at concurrency 4 against one worker — is a
+  **PLACEHOLDER** until the bank supplies its peak TPS (spec §14). It is a load one worker is known
+  to carry within NFR-1, not the expected production load. Override it with
+  `FRAUD_ACCEPTANCE_LOAD_REQUESTS` and `FRAUD_ACCEPTANCE_LOAD_CONCURRENCY` (per-worker concurrency).
 
 ## 16. Open owner decisions (spec §14, review §9) — the values in use are PLACEHOLDERS
 

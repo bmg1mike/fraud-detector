@@ -208,7 +208,7 @@ async def run(args: argparse.Namespace) -> int:
     return 0 if meets_p95 and meets_p99 else 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--url", required=True, help="API base URL, e.g. http://127.0.0.1:8000")
     p.add_argument(
@@ -224,6 +224,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--currency", default="NGN", help="The service's home currency.")
     p.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout (s).")
     p.add_argument("--seed", type=int, default=None)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = build_parser()
     args = p.parse_args(argv)
     if args.requests < 1 or args.concurrency < 1 or args.senders < 1:
         p.error("--requests, --concurrency and --senders must be >= 1")

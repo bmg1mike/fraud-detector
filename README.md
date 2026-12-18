@@ -176,13 +176,21 @@ one uvicorn worker, Postgres and Redis in Compose — not production hardware:
 | Concurrency | Throughput | Server p50 / p95 / p99 (ms) | NFR-1 |
 |---|---|---|---|
 | 1 | 75 req/s | 8.4 / 22.3 / 24.5 | met |
-| 4 | 129 req/s | 20.3 / 45.7 / 49.4 | met |
+| 4 | 129–136 req/s | 20.3 / 45.8 / 49.6 | met |
 | 10 | 108 req/s | 69.4 / 140.9 / 205.0 | **not met** |
 | 50 | 107 req/s | 172.6 / 250+ / 250+ | **not met** |
 
-One worker saturates at roughly 110–130 scoring requests/s; beyond that, requests queue inside the
-process and the in-service latency grows. Capacity is horizontal (more containers). Peak TPS is
-still unknown (spec §14), so size against it on the bank's hardware with `scripts/loadtest.py`.
+**NFR-1 is met at ≤4 concurrent requests per worker and not at 10+ concurrent requests per
+worker.** One worker saturates at roughly 110–136 scoring requests/s; beyond that, requests queue
+inside the process and the in-service latency grows. Each container runs **one uvicorn worker**
+(Prometheus metrics are per process), so capacity comes from **replicas**: the bank must size the
+replica count from its real peak TPS (spec §14, still unknown), measured on its own hardware with
+`scripts/loadtest.py`, so that no worker sees more concurrency than it can carry within NFR-1.
+
+The acceptance suite's load run (acceptance #1: 1000 requests at concurrency 4, one worker) is a
+**PLACEHOLDER** tied to that peak TPS: it checks that a single worker meets NFR-1 at a load it can
+carry, not that the deployment meets the bank's peak. Override it with
+`FRAUD_ACCEPTANCE_LOAD_REQUESTS` and `FRAUD_ACCEPTANCE_LOAD_CONCURRENCY`.
 
 ## Known gaps
 
@@ -202,5 +210,5 @@ and mitigations in [RUNBOOK §17](deploy/RUNBOOK.md#17-known-gaps-not-implemente
 - **M14** — no parallel replay for bank-scale training/rebuilds.
 - **H3** — `thresholds recommend --from-live` not built.
 - Fixed-window rate limiter (up to 2× at a window boundary); failed authentication is not rate
-  limited in the app (ingress/WAF); a hung Postgres is not bounded on the hot path; one uvicorn
-  worker per container.
+  limited in the app (ingress/WAF); a hung Postgres is not bounded on the hot path; one worker
+  per container (scale by replicas).

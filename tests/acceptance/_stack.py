@@ -20,7 +20,8 @@ Environment (all optional):
     FRAUD_ACCEPTANCE_BUILD=1           `up -d --build` (local runs after code changes)
     FRAUD_ACCEPTANCE_DOWN=1            `down -v` at the end (CI collects logs, then stops the stack)
     FRAUD_METRICS_TOKEN, FRAUD_HOME_CURRENCY, FRAUD_CONFIG_REFRESH_SECONDS: as the stack uses them
-    FRAUD_ACCEPTANCE_LOAD_REQUESTS / _CONCURRENCY   acceptance #1 load run (default 1000 / 4)
+    FRAUD_ACCEPTANCE_LOAD_REQUESTS / _CONCURRENCY   acceptance #1 load run (default 1000 / 4,
+                                       a PLACEHOLDER until the bank's peak TPS is known, spec §14)
 
 Acceptance #11 and the hung-database gap test pause and stop Redis and Postgres of THIS stack; never
 point the suite at a shared environment.
