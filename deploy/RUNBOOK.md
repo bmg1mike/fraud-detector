@@ -31,16 +31,22 @@ fraud() { docker compose run --rm cli "$@"; }    # the admin CLI (owner role, sh
 one container would each expose partial counters. Run more containers instead.
 
 **Database roles.**
-- `fraud_app` (created by migration 0001 with `FRAUD_APP_DB_PASSWORD`; `NOLOGIN` if unset):
-  `INSERT`+`SELECT` only on `audit_log`, `fraud_labels`, `transaction_ids` and
-  `runtime_config_versions`; `SELECT`/`INSERT`/`UPDATE` on `transactions`, `scoring_results`,
-  `model_registry`, `api_callers`. It can never update or delete audit rows.
-- The admin CLI uses `FRAUD_DATABASE_URL` = the **owner** role (partitions and imports need DDL).
-  **Recommendation:** create a dedicated `fraud_admin` role for operators instead of the owner,
-  grant it what the CLI needs, and then **revoke from `fraud_app`** the grants only the admin path
-  needs: `UPDATE` on `model_registry` and `api_callers`, and `INSERT` on `runtime_config_versions`
-  (rules/threshold/model publishes). The API then cannot change models, callers or config even if
-  compromised. Keep migrations on the owner role.
+- `fraud_app` (created by migration 0001 with `FRAUD_APP_DB_PASSWORD`; `NOLOGIN` if unset; narrowed
+  by migration 0004) — the API and the reconcile job:
+  - `INSERT`+`SELECT` on `audit_log`, `fraud_labels`, `transaction_ids`, `scoring_results` and
+    `transactions`; `UPDATE` only on the `transactions` columns `profile_applied`,
+    `spend_removed`, `outcome` and `outcome_at`;
+  - `SELECT` only on `runtime_config_versions`, `model_registry` and `api_callers`.
+  It can never update or delete audit rows, rewrite a stored decision, or change rules,
+  thresholds, models or callers, even if the API is compromised.
+- The admin CLI uses `FRAUD_DATABASE_URL` = the **owner** role: partitions and imports need DDL,
+  and every rules, threshold, model-lifecycle and caller change (`fraud rules load`,
+  `fraud config set-thresholds`, `fraud config set-model-can-block`, the model lifecycle
+  commands, `fraud callers add`, `fraud callers disable`) is published through it.
+  **Recommendation:** give operators a dedicated `fraud_admin` role instead of the owner (not a
+  superuser): the privileges the CLI needs on the other tables, but on `audit_log` only
+  `INSERT`+`SELECT` (never `UPDATE`, `DELETE` or `TRUNCATE`), so operators cannot rewrite the audit
+  trail either. Keep migrations, partitions and imports on the owner role.
 - Do **not** run the CLI engine at `REPEATABLE READ`/`SERIALIZABLE`: lifecycle steps rely on
   `READ COMMITTED` plus advisory locks (the default; don't override `isolation_level`).
 
@@ -70,6 +76,10 @@ docker compose down -v              # ALSO deletes the database, Redis and model
   run `migrate`, then roll the API containers. Migrations are forward-only in practice.
 - **Migration 0003** builds two `scoring_results` indexes **non-concurrently** inside the migration
   transaction: on a large table it holds a write lock while building. Run it in a quiet period.
+- **Migration 0004** narrows the `fraud_app` grants (§1) and builds the partial index
+  `ix_transactions_unremoved_spend` (the reconcile spend-removal sweep) **non-concurrently** on
+  every `transactions` partition: it holds a write lock on `transactions` while it builds, so run
+  it in a quiet period. After it, the API can no longer publish config: use the admin CLI.
 
 ---
 

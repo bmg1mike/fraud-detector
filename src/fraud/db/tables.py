@@ -57,6 +57,14 @@ transactions = Table(
         "received_at",
         postgresql_where=text("profile_applied = false"),
     ),
+    # migration 0004: the reconcile spend-removal sweep (repo.list_unremoved_spend)
+    Index(
+        "ix_transactions_unremoved_spend",
+        "outcome_at",
+        postgresql_where=text(
+            "outcome IN ('declined', 'abandoned') AND NOT spend_removed AND NOT blocked"
+        ),
+    ),
     postgresql_partition_by="RANGE (timestamp)",
 )
 

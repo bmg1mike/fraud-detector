@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from _governance import publish_model_versions
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from typer.testing import CliRunner
 
 from fraud.cli import app
@@ -340,15 +341,21 @@ def test_publish_atomic_when_audit_fails(
         assert c.execute(text("SELECT count(*) FROM runtime_config_versions")).scalar_one() == 0
 
 
-def test_rules_publish_needs_no_update_privilege(
+def test_app_role_is_refused_rules_publish(
     engine: Any, app_engine: Any, settings: Settings
 ) -> None:
-    """A publish is ONE insert (runtime_config_versions is append-only), so the least-privilege
-    role, which has SELECT and INSERT only on it, can publish rules too."""
-    c = ConfigStore(app_engine, settings).publish({"rules": [_rule("R1")]}, "a", "r")
-    assert c.rules_version == f"rules-{c.config_version}"
-    stored = ConfigStore(engine, settings).current()
-    assert (stored.config_version, stored.rules_version) == (c.config_version, c.rules_version)
+    """Rules, thresholds and model switches are published by the admin CLI under the owner role
+    only (final review I1): the least-privilege service role can read the config but a publish
+    is refused, and nothing is written."""
+    assert ConfigStore(app_engine, settings).current().config_version == 0  # reads are allowed
+    with pytest.raises(DBAPIError, match="permission denied"):
+        ConfigStore(app_engine, settings).publish({"rules": [_rule("R1")]}, "a", "r")
+    with engine.connect() as c:
+        assert c.execute(text("SELECT count(*) FROM runtime_config_versions")).scalar_one() == 0
+        n = c.execute(text("SELECT count(*) FROM audit_log WHERE kind = 'config_change'"))
+        assert n.scalar_one() == 0
+    owner = ConfigStore(engine, settings).publish({"rules": [_rule("R1")]}, "a", "r")
+    assert owner.rules_version == f"rules-{owner.config_version}"
 
 
 def test_publish_can_join_the_callers_transaction(engine: Any, settings: Settings) -> None:

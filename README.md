@@ -90,7 +90,7 @@ src/fraud/
   metrics.py, logging_config.py   Prometheus registry; JSON logs with IDs only
   cli.py                    `fraud` admin CLI (Typer)
 config/rules.default.yaml   starting rules (all dry_run, placeholder values)
-migrations/                 Alembic (0001 schema + fraud_app role/grants, 0002, 0003)
+migrations/                 Alembic (0001 schema + fraud_app role/grants, 0002, 0003, 0004 least-privilege grants)
 deploy/                     Dockerfile, docker-compose.yml, alerts.yml, prometheus.yml, RUNBOOK.md
 scripts/loadtest.py         load test (NFR-1)
 tests/unit, tests/integration (testcontainers), tests/acceptance (Compose stack, HTTP + CLI only)
