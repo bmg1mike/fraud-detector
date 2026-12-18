@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -524,8 +524,138 @@ def count_unapplied(conn: Connection, older_than: datetime) -> int:
     return int(n)
 
 
+# ---------------------------------------------------------------- model governance reads
+
+_LEVEL = "(CASE WHEN {s} >= {b} THEN 2 WHEN {s} >= {f} THEN 1 ELSE 0 END)"
+_A_LEVEL = _LEVEL.format(s="w.a", f="w.af", b="w.ab")
+
+# Shadow-window rows: scored with the shadow model, thresholds in force recorded. The join via
+# transaction_ids gives each row its partition key (payment_type lives on `transactions`).
+_SHADOW_WINDOW = """
+SELECT r.transaction_id, t.payment_type, r.score AS a, r.shadow_score AS s,
+       (r.thresholds->>'flag')::int AS af, (r.thresholds->>'block')::int AS ab
+  FROM scoring_results r
+  JOIN transaction_ids i ON i.transaction_id = r.transaction_id
+  JOIN transactions t ON t.transaction_id = i.transaction_id AND t.timestamp = i.timestamp
+ WHERE r.shadow_model_version = :v AND r.shadow_score IS NOT NULL
+   AND r.thresholds IS NOT NULL AND r.scored_at >= :start AND r.scored_at < :end
+"""
+
+_SHADOW_SUMMARY = f"""
+WITH w AS ({_SHADOW_WINDOW})
+SELECT GROUPING(w.payment_type) AS overall, w.payment_type, count(*) AS n,
+       sum(CASE WHEN w.a >= w.af THEN 1 ELSE 0 END) AS a_flag,
+       sum(CASE WHEN w.a >= w.ab THEN 1 ELSE 0 END) AS a_block,
+       sum(CASE WHEN w.s >= :sf THEN 1 ELSE 0 END) AS s_flag,
+       sum(CASE WHEN w.s >= :sb THEN 1 ELSE 0 END) AS s_block,
+       sum(CASE WHEN {_A_LEVEL} <> {_LEVEL.format(s="w.s", f=":sf", b=":sb")}
+           THEN 1 ELSE 0 END) AS disagree,
+       sum(CASE WHEN {_A_LEVEL} <> {_LEVEL.format(s="w.s", f="w.af", b="w.ab")}
+           THEN 1 ELSE 0 END) AS disagree_same,
+       corr(w.a::float8, w.s::float8) AS corr,
+       avg(abs(w.a - w.s)::float8) AS mad
+  FROM w
+ GROUP BY GROUPING SETS ((w.payment_type), ())
+"""
+
+# Labelled rows only (driven from the small labels table; the latest label wins).
+_SHADOW_LABELLED = f"""
+WITH latest AS (
+    SELECT DISTINCT ON (transaction_id) transaction_id, label
+      FROM fraud_labels
+     ORDER BY transaction_id, reported_at DESC, id DESC
+), w AS ({_SHADOW_WINDOW})
+SELECT w.payment_type, w.a, w.s, latest.label
+  FROM w JOIN latest ON latest.transaction_id = w.transaction_id
+ ORDER BY w.transaction_id
+"""
+
+
+@dataclass(frozen=True)
+class ShadowSummary:
+    """Counts over one slice of the shadow window (``payment_type`` None = all types).
+
+    Levels are model-only (0 allow, 1 flag, 2 block): active at the thresholds in force on each
+    row, shadow at the given shadow thresholds (``disagree``) or at those in force too
+    (``disagree_same``)."""
+
+    payment_type: str | None
+    n: int
+    active_flag: int
+    active_block: int
+    shadow_flag: int
+    shadow_block: int
+    disagree: int
+    disagree_same: int
+    correlation: float | None
+    mean_abs_diff: float | None
+
+
+def shadow_summary(
+    conn: Connection,
+    shadow_version: str,
+    start: datetime,
+    end: datetime,
+    shadow_flag: int,
+    shadow_block: int,
+) -> list[ShadowSummary]:
+    """Aggregates over rows scored with ``shadow_version`` in [start, end): the overall slice
+    first, then one per payment type. Computed in SQL, so the window can be large."""
+    rows = conn.execute(
+        text(_SHADOW_SUMMARY),
+        {"v": shadow_version, "start": start, "end": end, "sf": shadow_flag, "sb": shadow_block},
+    ).all()
+    out = [
+        ShadowSummary(
+            payment_type=None if r.overall else r.payment_type,
+            n=int(r.n or 0),
+            active_flag=int(r.a_flag or 0),
+            active_block=int(r.a_block or 0),
+            shadow_flag=int(r.s_flag or 0),
+            shadow_block=int(r.s_block or 0),
+            disagree=int(r.disagree or 0),
+            disagree_same=int(r.disagree_same or 0),
+            correlation=None if r.corr is None else float(r.corr),
+            mean_abs_diff=None if r.mad is None else float(r.mad),
+        )
+        for r in rows
+    ]
+    return sorted(out, key=lambda x: (x.payment_type is not None, x.payment_type or ""))
+
+
+def shadow_labelled(
+    conn: Connection, shadow_version: str, start: datetime, end: datetime
+) -> list[tuple[str, int, int, Label]]:
+    """(payment_type, active score, shadow score, latest label) for the LABELLED rows scored
+    with ``shadow_version`` in [start, end)."""
+    rows = conn.execute(
+        text(_SHADOW_LABELLED), {"v": shadow_version, "start": start, "end": end}
+    ).all()
+    return [(str(r[0]), int(r[1]), int(r[2]), Label(r[3])) for r in rows]
+
+
+@dataclass(frozen=True)
+class AuditRow:
+    id: int
+    kind: str
+    entity_id: str
+    payload: dict[str, Any]
+
+
+def list_audit(conn: Connection, kinds: Sequence[str]) -> list[AuditRow]:
+    """Audit rows of the given kinds, oldest first."""
+    q = (
+        select(audit_log.c.id, audit_log.c.kind, audit_log.c.entity_id, audit_log.c.payload)
+        .where(audit_log.c.kind.in_(list(kinds)))
+        .order_by(audit_log.c.id)
+    )
+    return [AuditRow(int(r[0]), r[1], r[2], dict(r[3])) for r in conn.execute(q)]
+
+
 __all__ = [
     "AmountOutOfRangeError",
+    "AuditRow",
+    "ShadowSummary",
     "count_unapplied",
     "StoredTransaction",
     "TxnState",
@@ -536,6 +666,7 @@ __all__ = [
     "insert_scored",
     "insert_unscored",
     "iter_events",
+    "list_audit",
     "list_unapplied",
     "list_unremoved_spend",
     "lock_state",
@@ -544,4 +675,6 @@ __all__ = [
     "mark_spend_removed_after_replay",
     "recent_fraud_labels",
     "set_outcome",
+    "shadow_labelled",
+    "shadow_summary",
 ]

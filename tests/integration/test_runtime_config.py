@@ -336,6 +336,34 @@ def test_publish_atomic_when_audit_fails(
         assert c.execute(text("SELECT count(*) FROM runtime_config_versions")).scalar_one() == 0
 
 
+def test_rules_publish_needs_no_update_privilege(
+    engine: Any, app_engine: Any, settings: Settings
+) -> None:
+    """A publish is ONE insert (runtime_config_versions is append-only), so the least-privilege
+    role, which has SELECT and INSERT only on it, can publish rules too."""
+    c = ConfigStore(app_engine, settings).publish({"rules": [_rule("R1")]}, "a", "r")
+    assert c.rules_version == f"rules-{c.config_version}"
+    stored = ConfigStore(engine, settings).current()
+    assert (stored.config_version, stored.rules_version) == (c.config_version, c.rules_version)
+
+
+def test_publish_can_join_the_callers_transaction(engine: Any, settings: Settings) -> None:
+    store = ConfigStore(engine, settings)
+    with pytest.raises(RuntimeError, match="later step"), engine.begin() as conn:
+        assert store.lock(conn).flag_threshold == 70
+        store.publish({"flag_threshold": 50}, "a", "r", conn=conn)
+        raise RuntimeError("a later step of the caller's transaction failed")
+    assert store.current().flag_threshold == 70  # rolled back with the caller; cache untouched
+    with engine.connect() as c:
+        assert c.execute(text("SELECT count(*) FROM runtime_config_versions")).scalar_one() == 0
+        assert (
+            c.execute(
+                text("SELECT count(*) FROM audit_log WHERE kind = 'config_change'")
+            ).scalar_one()
+            == 0
+        )
+
+
 def test_cli_rules_load_bad_yaml_exit_2(cli_env: None, tmp_path: Path) -> None:
     p = tmp_path / "bad.yaml"
     p.write_text("rules: [unclosed")

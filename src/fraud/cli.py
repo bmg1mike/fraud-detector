@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -17,7 +20,14 @@ from fraud.profiles.maintenance import rebuild_profiles, reconcile_unapplied
 from fraud.profiles.store import RedisProfileStore, make_redis
 from fraud.runtime_config import ConfigStore
 
-app = typer.Typer(no_args_is_help=True, help="Fraud detection API administration.")
+app = typer.Typer(
+    no_args_is_help=True,
+    help=(
+        "Fraud detection API administration. Run it with FRAUD_DATABASE_URL set to the "
+        "database OWNER role (partitions and imports need DDL); the API itself runs as the "
+        "least-privilege fraud_app role."
+    ),
+)
 profiles_app = typer.Typer(no_args_is_help=True, help="Sender profile maintenance.")
 app.add_typer(profiles_app, name="profiles")
 config_app = typer.Typer(no_args_is_help=True, help="Runtime configuration.")
@@ -26,6 +36,13 @@ rules_app = typer.Typer(no_args_is_help=True, help="Rule management.")
 app.add_typer(rules_app, name="rules")
 callers_app = typer.Typer(no_args_is_help=True, help="API callers and keys.")
 app.add_typer(callers_app, name="callers")
+models_app = typer.Typer(
+    no_args_is_help=True,
+    help="Model lifecycle: shadow -> approve -> activate, and rollback. Every step is audited.",
+)
+app.add_typer(models_app, name="models")
+db_app = typer.Typer(no_args_is_help=True, help="Database maintenance (needs the OWNER role).")
+app.add_typer(db_app, name="db")
 
 
 @app.command("train")
@@ -38,6 +55,24 @@ def train(
     ] = None,
 ) -> None:
     """Build, split, train, evaluate on the test split, choose thresholds and register."""
+    _train_and_register(source, data, currency, until)
+
+
+@app.command("retrain")
+def retrain(
+    until: Annotated[
+        datetime, typer.Option("--until", help="Train on payments before this date (UTC).")
+    ],
+) -> None:
+    """Retrain on the bank's own labelled history and register a CANDIDATE (run monthly).
+
+    Never shadows or activates: promotion is `fraud models shadow`, `approve`, `activate`."""
+    _train_and_register("bank", None, "NGN", until)
+
+
+def _train_and_register(
+    source: str, data: list[Path] | None, currency: str, until: datetime | None
+) -> None:
     from fraud.training.build import frame_from_bank, frame_from_labelled
     from fraud.training.datasets.sparkov import load_sparkov
     from fraud.training.train import SPARKOV_FEATURE_MASK, run_training
@@ -273,3 +308,217 @@ def callers_list() -> None:
         typer.echo(
             f"{c.caller_id}\trate={c.rate_limit_per_sec}/s\t{'active' if c.active else 'disabled'}"
         )
+
+
+# ---------------------------------------------------------------- models (Task 20)
+
+
+def _governed[T](step: Callable[[], T]) -> T:
+    """Run a lifecycle step; a refused transition exits 2 with the unmet condition."""
+    from fraud.model.registry import LifecycleError
+
+    try:
+        return step()
+    except (LifecycleError, ValueError) as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(2) from e
+    except SQLAlchemyError as e:  # never echo DB exception text
+        typer.echo(f"error: database error ({type(e).__name__})", err=True)
+        raise typer.Exit(1) from e
+
+
+def _iso(dt: datetime | None) -> str:
+    return "-" if dt is None else dt.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _switched(store: ConfigStore, what: str) -> None:
+    c = store.current()
+    typer.echo(
+        f"{what}: config version {c.config_version}, active={c.active_model_version} "
+        f"shadow={c.shadow_model_version} flag={c.flag_threshold} block={c.block_threshold}; "
+        f"API workers switch within {store.settings.config_refresh_seconds}s"
+    )
+
+
+@models_app.command("list")
+def models_list() -> None:
+    """List registered models, oldest first, after the versions the config serves."""
+    from fraud.model.registry import list_models
+
+    settings, engine = _engine()
+    c = ConfigStore(engine, settings).current()
+    typer.echo(
+        f"config_version={c.config_version} active={c.active_model_version} "
+        f"shadow={c.shadow_model_version}"
+    )
+    for m in list_models(engine):
+        th = m.thresholds or {}
+        typer.echo(
+            "\t".join(
+                [
+                    m.model_version,
+                    m.status,
+                    m.data_source,
+                    f"flag={th.get('flag')} block={th.get('block')}",
+                    f"created={_iso(m.created_at)}",
+                    f"shadow_since={_iso(m.shadow_since)}",
+                    f"approved_by={m.approved_by or '-'}",
+                    f"activated={_iso(m.activated_at)}",
+                ]
+            )
+        )
+
+
+@models_app.command("show")
+def models_show(version: str = typer.Argument(...)) -> None:
+    """Show a model's registry record: metrics, recommended thresholds, approvals."""
+    from fraud.model.registry import get_model
+
+    _, engine = _engine()
+    rec = get_model(engine, version)
+    if rec is None:
+        typer.echo(f"error: unknown model {version!r}", err=True)
+        raise typer.Exit(2)
+    typer.echo(json.dumps(asdict(rec), indent=2, sort_keys=True, default=str))
+
+
+@models_app.command("shadow")
+def models_shadow(
+    version: str = typer.Argument(...),
+    by: str = typer.Option(..., "--by", help="Who (recorded in the audit log)."),
+    reason: str = typer.Option(..., "--reason", help="Why (recorded in the audit log)."),
+) -> None:
+    """Start shadowing a candidate on live traffic (its result never affects decisions)."""
+    from fraud.model.registry import start_shadow
+
+    settings, engine = _engine()
+    store = ConfigStore(engine, settings)
+    _governed(lambda: start_shadow(engine, store, version, by, reason=reason))
+    _switched(store, f"{version} is in shadow")
+
+
+@models_app.command("approve")
+def models_approve(
+    version: str = typer.Argument(...),
+    by: str = typer.Option(..., "--by", help="The approving risk owner (audited)."),
+    reason: str = typer.Option(..., "--reason", help="Why (recorded in the audit log)."),
+) -> None:
+    """Record a named risk owner's approval of a model in shadow (spec §10.5)."""
+    from fraud.model.registry import approve
+
+    _, engine = _engine()
+    _governed(lambda: approve(engine, version, by, reason=reason))
+    typer.echo(f"{version} approved by {by}")
+
+
+@models_app.command("activate")
+def models_activate(
+    version: str = typer.Argument(...),
+    by: str = typer.Option(..., "--by", help="Who (recorded in the audit log)."),
+    reason: str = typer.Option(..., "--reason", help="Why (recorded in the audit log)."),
+    initial: bool = typer.Option(
+        False,
+        "--initial",
+        help="Go-live only: allowed if no model has EVER been active; still needs the "
+        "approval; skips the shadow period (recorded in the audit log).",
+    ),
+    keep_thresholds: bool = typer.Option(
+        False,
+        "--keep-thresholds",
+        help="Keep the thresholds in force instead of the model's recommended ones.",
+    ),
+) -> None:
+    """Make an approved shadow model active once its shadow period is over."""
+    from fraud.model.registry import activate
+
+    settings, engine = _engine()
+    store = ConfigStore(engine, settings)
+    _governed(
+        lambda: activate(
+            engine,
+            store,
+            settings,
+            version,
+            by,
+            datetime.now(UTC),
+            reason=reason,
+            initial=initial,
+            keep_thresholds=keep_thresholds,
+        )
+    )
+    _switched(store, f"activated {version}")
+
+
+@models_app.command("rollback")
+def models_rollback(
+    by: str = typer.Option(..., "--by", help="Who (recorded in the audit log)."),
+    reason: str = typer.Option(..., "--reason", help="Why (recorded in the audit log)."),
+) -> None:
+    """Emergency: undo the latest activation, restoring the previous model and the thresholds
+    in force before it. No shadow checks; audited."""
+    from fraud.model.registry import rollback
+
+    settings, engine = _engine()
+    store = ConfigStore(engine, settings)
+    restored = _governed(lambda: rollback(engine, store, by, reason=reason))
+    _switched(store, f"rolled back to {restored}")
+
+
+@models_app.command("retire")
+def models_retire(
+    version: str = typer.Argument(...),
+    by: str = typer.Option(..., "--by", help="Who (recorded in the audit log)."),
+    reason: str = typer.Option(..., "--reason", help="Why (recorded in the audit log)."),
+) -> None:
+    """Retire a candidate or shadow model (a shadow model stops being scored)."""
+    from fraud.model.registry import retire
+
+    settings, engine = _engine()
+    store = ConfigStore(engine, settings)
+    _governed(lambda: retire(engine, store, version, by, reason=reason))
+    typer.echo(f"{version} retired")
+
+
+@models_app.command("compare")
+def models_compare(
+    version: str = typer.Argument(...),
+    days: int = typer.Option(14, "--days", min=1, help="Look back this many days."),
+) -> None:
+    """Shadow vs active over the shadow window: decision rates, disagreement, score
+    correlation and, on labelled payments, PR-AUC and recall at fixed FPR (read-only)."""
+    from fraud.model.registry import compare_shadow
+
+    _, engine = _engine()
+    result = _governed(lambda: compare_shadow(engine, version, days))
+    typer.echo(json.dumps(result, indent=2, sort_keys=True))
+
+
+# ---------------------------------------------------------------- db
+
+
+@db_app.command("ensure-partitions")
+def db_ensure_partitions(
+    from_: Annotated[
+        datetime | None,
+        typer.Option("--from", help="First month (any day in it). Default: this month (UTC)."),
+    ] = None,
+    months_ahead: int = typer.Option(3, "--months-ahead", min=0, help="Further months."),
+) -> None:
+    """Create the monthly `transactions` partitions (idempotent; run monthly).
+
+    Needs the database OWNER role: the service role fraud_app cannot run DDL."""
+    from fraud.db.partitions import ensure_partitions
+
+    _, engine = _engine()
+    start = (from_ or datetime.now(UTC)).date()
+    try:
+        with engine.begin() as conn:
+            names = ensure_partitions(conn, start, months_ahead)
+    except SQLAlchemyError as e:
+        typer.echo(
+            f"error: cannot create partitions ({type(e).__name__}); this needs the database "
+            "owner role",
+            err=True,
+        )
+        raise typer.Exit(2) from e
+    typer.echo(f"partitions ensured: {', '.join(names)}")

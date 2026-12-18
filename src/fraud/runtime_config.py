@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from sqlalchemy import Connection, Engine, insert, select, text, update
+from sqlalchemy import Connection, Engine, insert, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from fraud.audit import AuditRecord
@@ -30,6 +30,9 @@ _ALLOWED = frozenset(
     }
 )
 DEFAULT_RULES_VERSION = "rules-0"
+_NEXT_VERSION = (
+    "SELECT nextval(pg_get_serial_sequence('runtime_config_versions', 'config_version'))"
+)
 
 
 def rule_to_dict(rule: Rule) -> dict[str, Any]:
@@ -124,7 +127,31 @@ class ConfigStore:
             self._fetched_at = now
         return self._cached
 
-    def publish(self, changes: dict[str, Any], changed_by: str, reason: str) -> RuntimeConfig:
+    @property
+    def settings(self) -> Settings:
+        return self._settings
+
+    def lock(self, conn: Connection) -> RuntimeConfig:
+        """Take the publish lock in ``conn``'s transaction and return the latest config.
+
+        The lock is held until that transaction ends, so a caller can check the config, change
+        other rows and ``publish(..., conn=conn)`` (which re-enters the lock) atomically."""
+        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LOCK_KEY})
+        latest = _latest(conn)
+        return _to_config(0, _default_payload()) if latest is None else _to_config(*latest)
+
+    def publish(
+        self,
+        changes: dict[str, Any],
+        changed_by: str,
+        reason: str,
+        *,
+        conn: Connection | None = None,
+    ) -> RuntimeConfig:
+        """Append a new config version and its ``config_change`` audit row atomically.
+
+        With ``conn`` the publish joins the caller's transaction (the caller commits; this
+        store's cache is left alone and catches up at its next refresh)."""
         unknown = set(changes) - _ALLOWED
         if unknown:
             raise ValueError(f"unknown config keys: {sorted(unknown)}")
@@ -133,48 +160,55 @@ class ConfigStore:
         new_rules: list[dict[str, Any]] | None = None
         if "rules" in changes:
             new_rules = self._validated_rules(changes["rules"])
-        changed_keys = set(changes)
-        with self._engine.begin() as conn:
-            # Serialise publishers: the second waits, then builds on the first's row.
-            conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LOCK_KEY})
-            latest = _latest(conn)
-            before = _default_payload() if latest is None else latest[1]
-            before_version = 0 if latest is None else latest[0]
-            after = dict(before)
-            after.update({k: v for k, v in changes.items() if k != "rules"})
-            if new_rules is not None:
-                after["rules"] = new_rules
-            self._validate(conn, after, changed_keys)
-            rules_changed = new_rules is not None and new_rules != before.get("rules")
-            result = conn.execute(
-                insert(runtime_config_versions)
-                .values(payload=after, changed_by=changed_by, reason=reason)
-                .returning(runtime_config_versions.c.config_version)
-            )
-            version = int(result.scalar_one())
-            if rules_changed:
-                after["rules_version"] = f"rules-{version}"
-                conn.execute(
-                    update(runtime_config_versions)
-                    .where(runtime_config_versions.c.config_version == version)
-                    .values(payload=after)
-                )
-            insert_audit(
-                conn,
-                AuditRecord(
-                    kind="config_change",
-                    entity_id=f"config-{version}",
-                    payload={
-                        "before": {"config_version": before_version, **before},
-                        "after": {"config_version": version, **after},
-                        "changed_by": changed_by,
-                        "reason": reason,
-                    },
-                ),
-            )
-        cfg = _to_config(version, after)
+        if conn is not None:
+            return self._publish(conn, changes, new_rules, changed_by, reason)
+        with self._engine.begin() as c:
+            cfg = self._publish(c, changes, new_rules, changed_by, reason)
         self._cached, self._fetched_at = cfg, self._clock()
         return cfg
+
+    def _publish(
+        self,
+        conn: Connection,
+        changes: dict[str, Any],
+        new_rules: list[dict[str, Any]] | None,
+        changed_by: str,
+        reason: str,
+    ) -> RuntimeConfig:
+        # Serialise publishers: the second waits, then builds on the first's row.
+        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LOCK_KEY})
+        latest = _latest(conn)
+        before = _default_payload() if latest is None else latest[1]
+        before_version = 0 if latest is None else latest[0]
+        after = dict(before)
+        after.update({k: v for k, v in changes.items() if k != "rules"})
+        if new_rules is not None:
+            after["rules"] = new_rules
+        self._validate(conn, after, set(changes))
+        # Allocate the version first so the row is written ONCE: the table is append-only
+        # (the service role has SELECT and INSERT on it, no UPDATE).
+        version = int(conn.execute(text(_NEXT_VERSION)).scalar_one())
+        if new_rules is not None and new_rules != before.get("rules"):
+            after["rules_version"] = f"rules-{version}"
+        conn.execute(
+            insert(runtime_config_versions).values(
+                config_version=version, payload=after, changed_by=changed_by, reason=reason
+            )
+        )
+        insert_audit(
+            conn,
+            AuditRecord(
+                kind="config_change",
+                entity_id=f"config-{version}",
+                payload={
+                    "before": {"config_version": before_version, **before},
+                    "after": {"config_version": version, **after},
+                    "changed_by": changed_by,
+                    "reason": reason,
+                },
+            ),
+        )
+        return _to_config(version, after)
 
     @staticmethod
     def _validated_rules(raw: Iterable[Rule | dict[str, Any]]) -> list[dict[str, Any]]:
