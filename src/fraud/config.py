@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     redis_timeout_seconds: float = 0.05
 
     max_model_reasons: int = 3
+    max_request_bytes: int = 16_384
     config_refresh_seconds: int = 5
 
     max_future_skew_seconds: int = 300
