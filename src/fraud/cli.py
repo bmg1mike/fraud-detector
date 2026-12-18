@@ -112,7 +112,11 @@ def rules_load(
     reason: str = typer.Option(..., "--reason"),
 ) -> None:
     """Publish the rules in a YAML file (top-level ``rules:`` list)."""
-    data = yaml.safe_load(path.read_text())
+    try:
+        data = yaml.safe_load(path.read_text())
+    except (yaml.YAMLError, UnicodeDecodeError) as e:
+        typer.echo(f"error: cannot parse {path}: {e}", err=True)
+        raise typer.Exit(2) from e
     if not isinstance(data, dict) or not isinstance(data.get("rules"), list):
         typer.echo("error: file must contain a top-level 'rules:' list", err=True)
         raise typer.Exit(2)

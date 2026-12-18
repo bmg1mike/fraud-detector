@@ -273,3 +273,71 @@ def test_cli_model_can_block_and_rules(cli_env: None) -> None:
     assert r.exit_code == 0, r.output
     listed = runner.invoke(app, ["rules", "list"])
     assert "AMOUNT_LIMIT_TRANSFER\tblock\tdry_run\tenabled" in listed.output
+
+
+def test_refresh_failure_serves_stale_then_recovers(engine: Any, settings: Settings) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    class Flaky:
+        broken = False
+
+        def connect(self) -> Any:
+            if self.broken:
+                raise OperationalError("select", {}, Exception("db down"))
+            return engine.connect()
+
+    flaky = Flaky()
+    clock = FakeClock()
+    store = ConfigStore(flaky, settings, clock=clock)  # type: ignore[arg-type]
+    assert store.current().flag_threshold == 70
+    ConfigStore(engine, settings).publish({"flag_threshold": 60}, "a", "r")
+    flaky.broken = True
+    clock.t = 6.0
+    assert store.current().flag_threshold == 70  # stale served, no crash
+    clock.t = 7.0
+    assert store.current().flag_threshold == 70  # backoff: not re-queried
+    flaky.broken = False
+    clock.t = 13.0
+    assert store.current().flag_threshold == 60  # recovered
+    cold = ConfigStore(Flaky(), settings)
+    cold._engine = Flaky()  # type: ignore[assignment]
+    cold._engine.broken = True  # type: ignore[attr-defined]
+    with pytest.raises(OperationalError):
+        cold.current()
+
+
+def test_model_check_only_for_changed_keys_and_types(engine: Any, settings: Settings) -> None:
+    _model(engine, "m1")
+    store = ConfigStore(engine, settings)
+    store.publish({"active_model_version": "m1"}, "a", "r")
+    with engine.begin() as c:
+        c.execute(text("DELETE FROM model_registry"))
+    assert store.publish({"flag_threshold": 50}, "a", "r").active_model_version == "m1"
+    with pytest.raises(ValueError):
+        store.publish({"shadow_model_version": 5}, "a", "r")
+
+
+@pytest.mark.parametrize("bad", [None, 5, "abc", [5], [None]])
+def test_non_list_rules_rejected(engine: Any, settings: Settings, bad: Any) -> None:
+    with pytest.raises(ValueError):
+        ConfigStore(engine, settings).publish({"rules": bad}, "a", "r")
+
+
+def test_publish_atomic_when_audit_fails(
+    engine: Any, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*a: Any, **k: Any) -> None:
+        raise RuntimeError("audit down")
+
+    monkeypatch.setattr("fraud.runtime_config.insert_audit", boom)
+    with pytest.raises(RuntimeError):
+        ConfigStore(engine, settings).publish({"flag_threshold": 50}, "a", "r")
+    with engine.connect() as c:
+        assert c.execute(text("SELECT count(*) FROM runtime_config_versions")).scalar_one() == 0
+
+
+def test_cli_rules_load_bad_yaml_exit_2(cli_env: None, tmp_path: Path) -> None:
+    p = tmp_path / "bad.yaml"
+    p.write_text("rules: [unclosed")
+    r = CliRunner().invoke(app, ["rules", "load", str(p), "--by", "a", "--reason", "r"])
+    assert r.exit_code == 2

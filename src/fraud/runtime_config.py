@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from sqlalchemy import Connection, Engine, insert, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from fraud.audit import AuditRecord
 from fraud.config import RuntimeConfig, Settings
@@ -108,8 +109,15 @@ class ConfigStore:
     def current(self) -> RuntimeConfig:
         now = self._clock()
         if self._cached is None or now - self._fetched_at > self._settings.config_refresh_seconds:
-            with self._engine.connect() as conn:
-                latest = _latest(conn)
+            try:
+                with self._engine.connect() as conn:
+                    latest = _latest(conn)
+            except SQLAlchemyError:
+                if self._cached is None:
+                    raise
+                log.warning("config refresh failed; serving last good config", exc_info=True)
+                self._fetched_at = now  # short backoff: retry after config_refresh_seconds
+                return self._cached
             self._cached = (
                 _to_config(0, _default_payload()) if latest is None else _to_config(*latest)
             )
@@ -125,6 +133,7 @@ class ConfigStore:
         new_rules: list[dict[str, Any]] | None = None
         if "rules" in changes:
             new_rules = self._validated_rules(changes["rules"])
+        changed_keys = set(changes)
         with self._engine.begin() as conn:
             # Serialise publishers: the second waits, then builds on the first's row.
             conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LOCK_KEY})
@@ -135,7 +144,7 @@ class ConfigStore:
             after.update({k: v for k, v in changes.items() if k != "rules"})
             if new_rules is not None:
                 after["rules"] = new_rules
-            self._validate(conn, after)
+            self._validate(conn, after, changed_keys)
             rules_changed = new_rules is not None and new_rules != before.get("rules")
             result = conn.execute(
                 insert(runtime_config_versions)
@@ -169,15 +178,17 @@ class ConfigStore:
 
     @staticmethod
     def _validated_rules(raw: Iterable[Rule | dict[str, Any]]) -> list[dict[str, Any]]:
-        dicts = [rule_to_dict(r) if isinstance(r, Rule) else r for r in raw]
+        if isinstance(raw, str | bytes | Mapping) or not isinstance(raw, Iterable):
+            raise ValueError("rules must be a list of rules")
         try:
+            dicts = [rule_to_dict(r) if isinstance(r, Rule) else r for r in raw]
             rules = load_rules(dicts)
-        except RuleValidationError as e:
+        except (RuleValidationError, AttributeError, TypeError) as e:
             raise ValueError(f"invalid rules: {e}") from e
         return [rule_to_dict(r) for r in rules]
 
     @staticmethod
-    def _validate(conn: Connection, after: Mapping[str, Any]) -> None:
+    def _validate(conn: Connection, after: Mapping[str, Any], changed: set[str]) -> None:
         flag, block = after["flag_threshold"], after["block_threshold"]
         if not (
             isinstance(flag, int)
@@ -192,9 +203,13 @@ class ConfigStore:
         if not isinstance(after["model_can_block"], bool):
             raise ValueError("model_can_block must be a bool")
         for key in ("active_model_version", "shadow_model_version"):
+            if key not in changed:
+                continue
             v = after.get(key)
             if v is None:
                 continue
+            if not isinstance(v, str):
+                raise ValueError(f"{key} must be a string")
             found = conn.execute(
                 select(model_registry.c.model_version).where(model_registry.c.model_version == v)
             ).first()
