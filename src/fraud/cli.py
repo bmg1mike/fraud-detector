@@ -24,6 +24,58 @@ rules_app = typer.Typer(no_args_is_help=True, help="Rule management.")
 app.add_typer(rules_app, name="rules")
 
 
+@app.command("train")
+def train(
+    source: str = typer.Option(..., "--source", help="sparkov or bank"),
+    data: Annotated[list[Path] | None, typer.Option("--data", help="Sparkov CSV(s).")] = None,
+    currency: str = typer.Option("NGN", "--currency", help="Currency label for sparkov rows."),
+    until: Annotated[
+        datetime | None, typer.Option("--until", help="Bank: train before this.")
+    ] = None,
+) -> None:
+    """Build, split, train, evaluate on the test split, choose thresholds and register."""
+    from fraud.training.build import frame_from_bank, frame_from_labelled
+    from fraud.training.datasets.sparkov import load_sparkov
+    from fraud.training.train import SPARKOV_FEATURE_MASK, run_training
+
+    settings, engine = _engine()
+    if source == "sparkov":
+        if not data:
+            typer.echo("error: --data PATH... is required for --source sparkov", err=True)
+            raise typer.Exit(2)
+        frame = frame_from_labelled(load_sparkov(data, currency), settings)
+        mask: tuple[str, ...] = SPARKOV_FEATURE_MASK
+    elif source == "bank":
+        if until is None:
+            typer.echo("error: --until DATE is required for --source bank", err=True)
+            raise typer.Exit(2)
+        frame = frame_from_bank(
+            engine, settings, until if until.tzinfo else until.replace(tzinfo=UTC)
+        )
+        mask = ()
+    else:
+        typer.echo("error: --source must be 'sparkov' or 'bank'", err=True)
+        raise typer.Exit(2)
+    try:
+        res = run_training(engine, settings, frame, source, feature_mask=mask)
+    except ValueError as e:  # includes ThresholdError
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(1) from e
+    r = res.report
+    typer.echo(f"test n={r.n} fraud={r.n_fraud} pr_auc={r.pr_auc:.4f}")
+    for f, v in r.recall_at_fpr.items():
+        typer.echo(f"recall@fpr={f}: {v:.4f}")
+    typer.echo(
+        f"flag_rate={r.flag_rate:.4%} block_rate={r.block_rate:.4%} "
+        f"precision(flag+)={r.precision_flag_or_above:.4f} "
+        f"recall(flag+)={r.recall_flag_or_above:.4f}"
+    )
+    for t, d in r.per_payment_type.items():
+        typer.echo(f"  {t}: {d}")
+    typer.echo(f"recommended thresholds: flag={res.flag_threshold} block={res.block_threshold}")
+    typer.echo(f"registered {res.version} (status=candidate)")
+
+
 def _engine() -> tuple[Settings, Engine]:
     settings = Settings()
     return settings, create_engine(settings.database_url)
