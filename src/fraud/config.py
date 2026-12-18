@@ -1,0 +1,50 @@
+"""Shared kernel: settings and runtime config. Depends on no other fraud module."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from fraud.rules import Rule  # defined in Task 4
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="FRAUD_", env_file=".env", extra="ignore")
+
+    database_url: str
+    redis_url: str
+    model_dir: Path
+    home_currency: str
+
+    warmup_min_transactions: int = 10
+    warmup_min_days: int = 14
+    profile_db_fallback_timeout_ms: int = 30
+
+    max_model_reasons: int = 3
+    config_refresh_seconds: int = 5
+
+    max_future_skew_seconds: int = 300
+    max_past_age_hours: int = 24
+
+    receiver_memory: int = 1000
+    label_maturity_days: int = 30
+    shadow_period_days: int = 14
+
+    payment_types: tuple[str, ...] = ("transfer", "card", "wallet", "bill", "withdrawal", "other")
+    bank_timezone: str = "UTC"
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    config_version: int
+    flag_threshold: int
+    block_threshold: int
+    model_can_block: bool
+    active_model_version: str | None
+    shadow_model_version: str | None
+    rules: tuple[Rule, ...]
+    rules_version: str
