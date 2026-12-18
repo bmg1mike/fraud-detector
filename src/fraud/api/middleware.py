@@ -96,6 +96,7 @@ class RequestContextMiddleware:
                     "method": scope["method"],
                     "path": _log_path(scope),
                     "status": status,
+                    "caller_id": scope.get("state", {}).get("caller_id", "-"),
                     "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
                 },
             )

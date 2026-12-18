@@ -10,29 +10,12 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import ValidationError
 
 from fraud.api.auth import authenticate
+from fraud.api.body import read_json_body
 from fraud.api.deps import Services, get_services
 from fraud.api.errors import RETRY_AFTER_SECONDS, ApiError, field_errors_from_validation
 from fraud.api.schemas import ErrorBody, ScoreRequest, ScoreResponse
 
 router = APIRouter()
-
-
-async def _read_body(request: Request, limit: int) -> bytes:
-    declared = request.headers.get("content-length")
-    if declared is not None and declared.isdigit() and int(declared) > limit:
-        raise _too_large(limit)
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > limit:
-            raise _too_large(limit)
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _too_large(limit: int) -> ApiError:
-    return ApiError(413, "payload_too_large", f"Request body must be at most {limit} bytes.")
 
 
 @router.post(
@@ -57,10 +40,7 @@ async def score_transaction(
     services: Annotated[Services, Depends(get_services)],
     caller_id: Annotated[str, Depends(authenticate)],
 ) -> ScoreResponse:
-    ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
-    if ctype != "application/json":
-        raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json.")
-    raw = await _read_body(request, services.settings.max_request_bytes)
+    raw = await read_json_body(request, services.settings.max_request_bytes)
     try:
         parsed = ScoreRequest.model_validate_json(raw, strict=True)
     except ValidationError as e:

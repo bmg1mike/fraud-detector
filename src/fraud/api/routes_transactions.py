@@ -7,11 +7,12 @@ from typing import Annotated, Literal
 
 from anyio import to_thread
 from fastapi import APIRouter, Depends, Path, Request
-from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from fraud.api.auth import authenticate
+from fraud.api.body import read_json_body
 from fraud.api.deps import Services, get_services
-from fraud.api.errors import ApiError
+from fraud.api.errors import ApiError, field_errors_from_validation
 from fraud.api.schemas import ErrorBody, FieldError, ReasonOut
 from fraud.db import repo
 from fraud.domain import Label, Outcome
@@ -40,6 +41,17 @@ class OutcomeRequest(BaseModel):
 
     outcome: Literal["completed", "declined", "abandoned"]
     occurred_at: AwareDatetime
+
+
+async def _parse[M: BaseModel](request: Request, services: Services, model: type[M]) -> M:
+    """Runs after authenticate (a dependency): size/type limits and the 400 envelope as /score."""
+    raw = await read_json_body(request, services.settings.max_request_bytes)
+    try:
+        return model.model_validate_json(raw, strict=True)
+    except ValidationError as e:
+        raise ApiError(
+            400, "invalid_request", "Invalid request.", field_errors_from_validation(e)
+        ) from None
 
 
 class AcceptedResponse(BaseModel):
@@ -83,11 +95,11 @@ _ERRORS = {
 )
 async def post_feedback(
     transaction_id: _TxnId,
-    body: FeedbackRequest,
     request: Request,
     services: Annotated[Services, Depends(get_services)],
     caller_id: Annotated[str, Depends(authenticate)],
 ) -> AcceptedResponse:
+    body = await _parse(request, services, FeedbackRequest)
     _check_not_future(services, "reported_at", body.reported_at)
     try:
         await to_thread.run_sync(
@@ -114,11 +126,11 @@ async def post_feedback(
 )
 async def post_outcome(
     transaction_id: _TxnId,
-    body: OutcomeRequest,
     request: Request,
     services: Annotated[Services, Depends(get_services)],
     caller_id: Annotated[str, Depends(authenticate)],
 ) -> AcceptedResponse:
+    body = await _parse(request, services, OutcomeRequest)
     _check_not_future(services, "occurred_at", body.occurred_at)
     try:
         await to_thread.run_sync(

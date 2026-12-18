@@ -193,14 +193,16 @@ def rules_list() -> None:
 @callers_app.command("add")
 def callers_add(
     name: str = typer.Argument(..., help="Caller id (appears in logs and audit records)."),
-    rate: int | None = typer.Option(None, "--rate", help="Requests per second."),
+    rate: int = typer.Option(..., "--rate", help="Requests per second (must be > 0)."),
+    by: str = typer.Option(..., "--by"),
+    reason: str = typer.Option(..., "--reason"),
 ) -> None:
     """Create a caller and print its API key ONCE (only a hash is stored)."""
     from fraud.api.auth import create_caller
 
-    settings, engine = _engine()
+    _, engine = _engine()
     try:
-        key = create_caller(engine, name, rate or settings.default_rate_limit_per_sec)
+        key = create_caller(engine, name, rate, by, reason)
     except ValueError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2) from e
@@ -209,12 +211,17 @@ def callers_add(
 
 
 @callers_app.command("disable")
-def callers_disable(name: str = typer.Argument(...)) -> None:
-    """Disable a caller (takes effect within the auth cache TTL, 30 s by default)."""
+def callers_disable(
+    name: str = typer.Argument(...),
+    by: str = typer.Option(..., "--by"),
+    reason: str = typer.Option(..., "--reason"),
+) -> None:
+    """Disable a caller. Takes effect within the auth cache (30 s), but can take up to
+    auth_stale_max_seconds (300 s) if the API cannot reach the database."""
     from fraud.api.auth import disable_caller
 
     _, engine = _engine()
-    if not disable_caller(engine, name):
+    if not disable_caller(engine, name, by, reason):
         typer.echo(f"error: no active caller {name!r}", err=True)
         raise typer.Exit(1)
     typer.echo(f"caller {name} disabled")

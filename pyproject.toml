@@ -37,6 +37,7 @@ testpaths = ["tests"]
 markers = [
     "integration: needs Docker (Postgres/Redis via testcontainers)",
     "acceptance: end-to-end acceptance tests",
+    "raw_auth: test manages API keys itself (no default key is injected)",
 ]
 
 [tool.ruff]

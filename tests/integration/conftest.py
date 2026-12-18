@@ -9,7 +9,7 @@ DEFAULT_KEY = "test-default-key-not-a-secret"
 @pytest.fixture(autouse=True)
 def _default_api_key(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Existing API tests send a default key; test_auth.py exercises auth itself."""
-    if "env" not in request.fixturenames or request.module.__name__ == "test_auth":
+    if "env" not in request.fixturenames or request.node.get_closest_marker("raw_auth") is not None:
         return
     from fastapi.testclient import TestClient
     from sqlalchemy import text

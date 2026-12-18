@@ -2,16 +2,22 @@
 
 * Keys are ``secrets.token_urlsafe(32)`` values (256 bits). Only ``sha256(key)`` is stored, so a
   database read cannot reveal a key, and the high-entropy input makes a salted/slow hash
-  unnecessary. The hash is compared with ``hmac.compare_digest``. Only ``caller_id`` is ever
-  logged or audited, never a key or its hash.
-* Lookups are cached per process for ``auth_cache_seconds`` (default 30): **a disabled caller keeps
-  working for up to that long** on each running instance. If the database fails when an entry has
-  expired, the stale entry is served for up to ``auth_stale_max_seconds``; with no usable entry
-  the request gets 503 ``scoring_unavailable``.
+  unnecessary. The presented key is hashed *before* any lookup, so the lookup (a dict access)
+  works on the hash, not on the secret: timing reveals nothing usable about the key itself.
+  Only ``caller_id`` is ever logged or audited, never a key or its hash.
+* Lookups use an in-memory snapshot ``{key_hash: Caller}`` of the whole ``api_callers`` table,
+  refreshed at most every ``auth_cache_seconds`` (default 30) with ONE query, single-flight under
+  a lock. An unknown key is a dict miss and never touches the database, so unauthenticated floods
+  cost no DB work. **A disabled caller keeps working for up to that long** on each running
+  instance. If a refresh fails, the previous snapshot keeps serving for up to
+  ``auth_stale_max_seconds`` (so revocation lag can reach that during a DB outage); with no usable
+  snapshot the request gets 503 ``scoring_unavailable``.
 * Rate limit: Redis ``INCR ratelimit:{caller}:{epoch_second}`` with a 2 s expiry. Over the caller's
   ``rate_limit_per_sec`` -> 429. **It fails open** (ruling R8): if Redis is down or slow the
   request is allowed and a ``rate_limiter_unavailable`` warning with the caller_id is logged
-  (count it for the metric).
+  once per breaker trip. After a failure the limiter is skipped for ``ratelimit_breaker_seconds``
+  so a dead Redis adds no per-request latency.
+* **Failed authentication attempts are not rate-limited by the app**; the ingress/WAF must do it.
 * Known gap (ruling R4/H12): callers have no scopes; any active caller may use every ``/v1`` route.
 * Health endpoints are unauthenticated. Whether the Task 19 metrics endpoint needs a key is
   decided there (it should be reachable only from the monitoring network).
@@ -20,12 +26,14 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import logging
+import re
 import secrets
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import redis
 from fastapi import Request
 from sqlalchemy import Engine, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -58,49 +66,60 @@ class AuthUnavailable(Exception):
 
 
 class Authenticator:
+    _RETRY_AFTER_FAILURE = 1.0  # seconds between refresh attempts while the DB is failing
+
     def __init__(self, engine: Engine, settings: Settings, clock: Callable[[], float]) -> None:
         self.engine = engine
         self._ttl = settings.auth_cache_seconds
         self._stale_max = settings.auth_stale_max_seconds
+        self._breaker_seconds = settings.ratelimit_breaker_seconds
         self._clock = clock
-        self._hits: dict[str, tuple[Caller, float]] = {}
-        self._misses: dict[
-            str, float
-        ] = {}  # bounded negative cache: unknown keys cannot flood the DB
+        self._lock = threading.Lock()
+        self._snapshot: dict[str, Caller] | None = None
+        self._loaded_at = 0.0
+        self._next_try = 0.0
+        self._limiter_skip_until = 0.0
 
     def resolve(self, key_hash: str) -> Caller | None:
-        now = self._clock()
-        hit = self._hits.get(key_hash)
-        if hit is not None and now - hit[1] < self._ttl:
-            return hit[0]
-        missed = self._misses.get(key_hash)
-        if missed is not None and now - missed < self._ttl:
-            return None
-        try:
-            found = self._load(key_hash)
-        except (SQLAlchemyError, OSError) as e:
-            log.warning("auth lookup failed", extra={"error": type(e).__name__})
-            if hit is not None and now - hit[1] < self._stale_max:
-                return hit[0]
-            raise AuthUnavailable from None
-        if found is None:
-            self._hits.pop(key_hash, None)
-            if len(self._misses) >= _NEG_CACHE_MAX:
-                self._misses.clear()
-            self._misses[key_hash] = now
-            return None
-        self._misses.pop(key_hash, None)
-        self._hits[key_hash] = (found, now)
-        return found
+        return self._current().get(key_hash)
 
-    def _load(self, key_hash: str) -> Caller | None:
+    def _fresh(self, now: float) -> bool:
+        return self._snapshot is not None and now - self._loaded_at < self._ttl
+
+    def _current(self) -> dict[str, Caller]:
+        now = self._clock()
+        snap = self._snapshot
+        if snap is not None and self._fresh(now):
+            return snap
+        with self._lock:  # single flight: waiters re-check after the leader refreshed
+            now = self._clock()
+            if self._snapshot is not None and self._fresh(now):
+                return self._snapshot
+            if now >= self._next_try:
+                try:
+                    self._snapshot = self._load_all()
+                    self._loaded_at = now
+                    return self._snapshot
+                except (SQLAlchemyError, OSError) as e:
+                    log.warning("auth refresh failed", extra={"error": type(e).__name__})
+                    self._next_try = now + self._RETRY_AFTER_FAILURE
+            if self._snapshot is not None and now - self._loaded_at < self._stale_max:
+                return self._snapshot
+            raise AuthUnavailable
+
+    def _load_all(self) -> dict[str, Caller]:
         with self.engine.connect() as conn:
-            row = conn.execute(
-                select(api_callers).where(api_callers.c.key_hash == key_hash)
-            ).first()
-        if row is None or not hmac.compare_digest(row.key_hash, key_hash):
-            return None
-        return Caller(row.caller_id, row.rate_limit_per_sec, row.active)
+            rows = conn.execute(select(api_callers)).all()
+        return {r.key_hash: Caller(r.caller_id, r.rate_limit_per_sec, r.active) for r in rows}
+
+    def limiter_allowed_to_try(self) -> bool:
+        return self._clock() >= self._limiter_skip_until
+
+    def trip_limiter_breaker(self) -> bool:
+        """Open the breaker; True if it was closed (log once per trip)."""
+        was_closed = self.limiter_allowed_to_try()
+        self._limiter_skip_until = self._clock() + self._breaker_seconds
+        return was_closed
 
 
 _UNAUTHORIZED = ApiError(
@@ -126,23 +145,26 @@ def _bearer(request: Request) -> str | None:
     return token if scheme.lower() == "bearer" and token else None
 
 
-def _within_limit(services: Services, caller: Caller) -> bool:
+def _within_limit(services: Services, auth: Authenticator, caller: Caller) -> bool:
     """Fixed one-second window per caller. Fails open when Redis is unavailable."""
+    if not auth.limiter_allowed_to_try():
+        return True
     key = f"ratelimit:{caller.caller_id}:{int(services.clock())}"
     try:
         with services.store.client.pipeline(transaction=True) as pipe:
             pipe.incr(key)
             pipe.expire(key, 2)
             count = int(pipe.execute()[0])
-    except Exception as e:
-        log.warning(
-            "rate limiter unavailable; allowing request",
-            extra={
-                "event": "rate_limiter_unavailable",
-                "caller_id": caller.caller_id,
-                "error": type(e).__name__,
-            },
-        )
+    except (redis.RedisError, OSError) as e:
+        if auth.trip_limiter_breaker():
+            log.warning(
+                "rate limiter unavailable; allowing requests",
+                extra={
+                    "event": "rate_limiter_unavailable",
+                    "caller_id": caller.caller_id,
+                    "error": type(e).__name__,
+                },
+            )
         return True
     return count <= caller.rate_limit_per_sec
 
@@ -171,7 +193,7 @@ def authenticate(request: Request) -> str:
         raise _unauthorized()
     if not caller.active:
         raise ApiError(403, "forbidden", "Caller is not allowed.")
-    if not _within_limit(services, caller):
+    if not _within_limit(services, auth, caller):
         raise ApiError(
             429,
             "rate_limited",
@@ -184,35 +206,42 @@ def authenticate(request: Request) -> str:
 
 # ---------------------------------------------------------------- administration (CLI)
 
+CALLER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-def create_caller(engine: Engine, name: str, rate_limit_per_sec: int) -> str:
+
+def create_caller(engine: Engine, name: str, rate_limit_per_sec: int, by: str, reason: str) -> str:
     """Create an active caller and return its new key (shown once; only the hash is stored)."""
+    if not CALLER_NAME.fullmatch(name):
+        raise ValueError("caller name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    if rate_limit_per_sec < 1:
+        raise ValueError("rate must be at least 1 request per second")
     key = secrets.token_urlsafe(32)
     try:
-        register_caller(engine, name, hash_key(key), rate_limit_per_sec)
+        with engine.begin() as conn:
+            conn.execute(
+                insert(api_callers).values(
+                    caller_id=name, key_hash=hash_key(key), rate_limit_per_sec=rate_limit_per_sec
+                )
+            )
+            repo.insert_audit(
+                conn,
+                AuditRecord(
+                    "caller_added",
+                    name,
+                    {
+                        "caller_id": name,
+                        "rate_limit_per_sec": rate_limit_per_sec,
+                        "by": by,
+                        "reason": reason,
+                    },
+                ),
+            )
     except IntegrityError:
         raise ValueError(f"caller {name!r} already exists") from None
     return key
 
 
-def register_caller(engine: Engine, name: str, key_hash: str, rate_limit_per_sec: int) -> None:
-    if rate_limit_per_sec < 1:
-        raise ValueError("rate must be at least 1 request per second")
-    with engine.begin() as conn:
-        conn.execute(
-            insert(api_callers).values(
-                caller_id=name, key_hash=key_hash, rate_limit_per_sec=rate_limit_per_sec
-            )
-        )
-        repo.insert_audit(
-            conn,
-            AuditRecord(
-                "caller_added", name, {"caller_id": name, "rate_limit_per_sec": rate_limit_per_sec}
-            ),
-        )
-
-
-def disable_caller(engine: Engine, name: str) -> bool:
+def disable_caller(engine: Engine, name: str, by: str, reason: str) -> bool:
     """Deactivate an active caller; False if there is no such active caller."""
     with engine.begin() as conn:
         res = conn.execute(
@@ -222,7 +251,10 @@ def disable_caller(engine: Engine, name: str) -> bool:
         )
         if res.rowcount == 0:
             return False
-        repo.insert_audit(conn, AuditRecord("caller_disabled", name, {"caller_id": name}))
+        repo.insert_audit(
+            conn,
+            AuditRecord("caller_disabled", name, {"caller_id": name, "by": by, "reason": reason}),
+        )
     return True
 
 

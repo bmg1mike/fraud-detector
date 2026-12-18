@@ -26,6 +26,8 @@ from fraud.api.auth import (
 from fraud.cli import app as cli_app
 from fraud.profiles.store import RedisProfileStore, make_redis
 
+pytestmark = pytest.mark.raw_auth
+
 
 class Clock:
     def __init__(self, t: float = 1_800_000_000.0) -> None:
@@ -45,13 +47,17 @@ def make_client(env: Env, clock: Clock, **kw: Any) -> TestClient:
     return TestClient(create_app(services=svc), raise_server_exceptions=False)
 
 
+def mk(env: Env, name: str, rate: int) -> str:
+    return create_caller(env.admin, name, rate, "tester", "test setup")
+
+
 def hdr(key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {key}"}
 
 
 @pytest.fixture
 def key(env: Env) -> str:
-    return create_caller(env.admin, "payments", rate_limit_per_sec=100)
+    return mk(env, "payments", 100)
 
 
 @pytest.fixture
@@ -85,7 +91,7 @@ def test_valid_key_200(client: TestClient, key: str) -> None:
 
 
 def test_disabled_caller_403(env: Env, client: TestClient, key: str) -> None:
-    assert disable_caller(env.admin, "payments") is True
+    assert disable_caller(env.admin, "payments", "t", "t") is True
     r = post(client, body(), headers=hdr(key))  # fresh cache -> DB says inactive
     assert r.status_code == 403
     assert r.json()["error"]["code"] == "forbidden"
@@ -95,14 +101,14 @@ def test_revocation_takes_effect_within_cache_ttl(
     env: Env, client: TestClient, clock: Clock, key: str
 ) -> None:
     assert post(client, body(transaction_id="a1"), headers=hdr(key)).status_code == 200
-    disable_caller(env.admin, "payments")
+    disable_caller(env.admin, "payments", "t", "t")
     assert post(client, body(transaction_id="a2"), headers=hdr(key)).status_code == 200  # cached
     clock.t += env.settings.auth_cache_seconds + 1
     assert post(client, body(transaction_id="a3"), headers=hdr(key)).status_code == 403
 
 
 def test_rate_limit_429_then_recovery(env: Env, clock: Clock) -> None:
-    k = create_caller(env.admin, "limited", rate_limit_per_sec=2)
+    k = mk(env, "limited", 2)
     with make_client(env, clock) as c:
         assert post(c, body(transaction_id="r1"), headers=hdr(k)).status_code == 200
         assert post(c, body(transaction_id="r2"), headers=hdr(k)).status_code == 200
@@ -116,8 +122,8 @@ def test_rate_limit_429_then_recovery(env: Env, clock: Clock) -> None:
 
 
 def test_rate_limit_is_per_caller(env: Env, clock: Clock) -> None:
-    a = create_caller(env.admin, "a", rate_limit_per_sec=1)
-    b = create_caller(env.admin, "b", rate_limit_per_sec=1)
+    a = mk(env, "a", 1)
+    b = mk(env, "b", 1)
     with make_client(env, clock) as c:
         assert post(c, body(transaction_id="p1"), headers=hdr(a)).status_code == 200
         assert post(c, body(transaction_id="p2"), headers=hdr(a)).status_code == 429
@@ -127,7 +133,7 @@ def test_rate_limit_is_per_caller(env: Env, clock: Clock) -> None:
 def test_rate_limit_fails_open_when_redis_down(
     env: Env, clock: Clock, caplog: pytest.LogCaptureFixture
 ) -> None:
-    k = create_caller(env.admin, "tight", rate_limit_per_sec=1)
+    k = mk(env, "tight", 1)
     dead = RedisProfileStore(
         make_redis("redis://127.0.0.1:1/0", env.settings), env.settings, engine=env.engine
     )
@@ -186,23 +192,92 @@ def test_plaintext_key_never_stored_or_logged(
     assert key not in caplog.text and key + "x" not in caplog.text
 
 
-def test_auth_db_error_serves_cache_else_503(env: Env, clock: Clock, key: str) -> None:
+def test_auth_db_error_serves_stale_snapshot_then_stops(env: Env, clock: Clock, key: str) -> None:
     dead = create_engine("postgresql+psycopg://u:p@127.0.0.1:1/x", hide_parameters=True)
     auth = Authenticator(env.engine, env.settings, clock)
     got = auth.resolve(hash_key(key))
     assert got is not None and got.caller_id == "payments"
     auth.engine = dead
-    clock.t += env.settings.auth_cache_seconds + 1  # expired: refresh fails -> stale entry serves
+    clock.t += env.settings.auth_cache_seconds + 1  # expired: refresh fails -> stale serves
     again = auth.resolve(hash_key(key))
     assert again is not None and again.caller_id == "payments"
+    assert auth.resolve(hash_key("never-seen")) is None
+    clock.t += env.settings.auth_stale_max_seconds  # beyond the stale limit
     with pytest.raises(AuthUnavailable):
-        auth.resolve(hash_key("never-seen"))
+        auth.resolve(hash_key(key))
+
+
+def test_no_snapshot_and_db_down_is_503(env: Env, clock: Clock) -> None:
+    dead = create_engine("postgresql+psycopg://u:p@127.0.0.1:1/x", hide_parameters=True)
     with TestClient(
         create_app(services=replace(services(env), engine=dead, clock=clock)),
         raise_server_exceptions=False,
     ) as c:
         r = c.get("/v1/transactions/x", headers=hdr("whatever"))
     assert r.status_code == 503 and r.json()["error"]["code"] == "scoring_unavailable"
+
+
+def test_unknown_keys_never_hit_the_db(env: Env, clock: Clock, key: str) -> None:
+    auth = Authenticator(env.engine, env.settings, clock)
+    auth.resolve(hash_key(key))
+    auth.engine = create_engine("postgresql+psycopg://u:p@127.0.0.1:1/x")  # any query would fail
+    for i in range(50):
+        assert auth.resolve(hash_key(f"junk-{i}")) is None  # no AuthUnavailable: no DB access
+
+
+def test_feedback_outcome_authenticate_before_reading_body(client: TestClient, key: str) -> None:
+    for path in ("feedback", "outcome"):
+        url = f"/v1/transactions/t1/{path}"
+        h = {"Content-Type": "application/json"}
+        assert client.post(url, content=b"{bad", headers=h).status_code == 401
+        big = b"{" + b" " * 100_000 + b"}"
+        assert client.post(url, content=big, headers=h).status_code == 401
+        assert client.post(url, content=big, headers={**h, **hdr(key)}).status_code == 413
+        assert client.post(url, content=b"{bad", headers={**h, **hdr(key)}).status_code == 400
+        wrong_type = client.post(url, content=b"{}", headers={**hdr(key)})
+        assert wrong_type.status_code == 415
+
+
+def test_rate_limit_breaker_bounds_latency_on_hung_redis(env: Env, clock: Clock) -> None:
+    import socket
+    import threading
+    import time
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    held: list[socket.socket] = []
+
+    def accept() -> None:
+        while True:
+            try:
+                held.append(srv.accept()[0])  # accept, never reply
+            except OSError:
+                return
+
+    threading.Thread(target=accept, daemon=True).start()
+    k = mk(env, "hung", 1)
+    hung = RedisProfileStore(
+        make_redis(f"redis://127.0.0.1:{srv.getsockname()[1]}/0", env.settings),
+        env.settings,
+        engine=env.engine,
+    )
+    try:
+        with make_client(env, clock, store=hung) as c:
+            t0 = time.perf_counter()
+            assert c.get("/v1/transactions/nope", headers=hdr(k)).status_code == 404
+            first = time.perf_counter() - t0
+            assert first < 1.0  # one timed-out call (50 ms socket timeout), fail open
+            t0 = time.perf_counter()
+            for _ in range(10):
+                assert c.get("/v1/transactions/nope", headers=hdr(k)).status_code == 404
+            assert time.perf_counter() - t0 < first * 10 + 0.5  # breaker open: limiter skipped
+            clock.t += env.settings.ratelimit_breaker_seconds + 1  # closes: tries (and fails) again
+            assert c.get("/v1/transactions/nope", headers=hdr(k)).status_code == 404
+    finally:
+        srv.close()
+        for h in held:
+            h.close()
 
 
 def test_cli_callers_lifecycle_and_audit(
@@ -213,18 +288,41 @@ def test_cli_callers_lifecycle_and_audit(
     monkeypatch.setenv("FRAUD_MODEL_DIR", str(tmp_path))
     monkeypatch.setenv("FRAUD_HOME_CURRENCY", "NGN")
     runner = CliRunner()
-    add = runner.invoke(cli_app, ["callers", "add", "core-banking", "--rate", "25"])
+    add = runner.invoke(
+        cli_app,
+        ["callers", "add", "core-banking", "--rate", "25", "--by", "op", "--reason", "onboard"],
+    )
     assert add.exit_code == 0, add.output
     printed = add.output.strip().split()[-1]
-    assert len(printed) >= 40
-    dup = runner.invoke(cli_app, ["callers", "add", "core-banking", "--rate", "25"])
+    assert len(printed) >= 40 and add.output.count(printed) == 1
+    for bad in (["--rate", "0"], ["--rate", "-3"]):
+        r0 = runner.invoke(cli_app, ["callers", "add", "zero", *bad, "--by", "o", "--reason", "x"])
+        assert r0.exit_code != 0
+    badname = runner.invoke(
+        cli_app, ["callers", "add", "bad name!", "--rate", "5", "--by", "o", "--reason", "x"]
+    )
+    assert badname.exit_code == 2
+    assert (
+        runner.invoke(cli_app, ["callers", "add", "x", "--by", "o", "--reason", "x"]).exit_code != 0
+    )
+    dup = runner.invoke(
+        cli_app,
+        ["callers", "add", "core-banking", "--rate", "25", "--by", "op", "--reason", "onboard"],
+    )
     assert dup.exit_code != 0 and printed not in dup.output
     lst = runner.invoke(cli_app, ["callers", "list"])
     assert "core-banking" in lst.output and "active" in lst.output and printed not in lst.output
     assert hash_key(printed) not in lst.output
-    off = runner.invoke(cli_app, ["callers", "disable", "core-banking"])
+    off = runner.invoke(
+        cli_app, ["callers", "disable", "core-banking", "--by", "op", "--reason", "offboard"]
+    )
     assert off.exit_code == 0, off.output
-    assert runner.invoke(cli_app, ["callers", "disable", "ghost"]).exit_code != 0
+    assert (
+        runner.invoke(
+            cli_app, ["callers", "disable", "ghost", "--by", "op", "--reason", "x"]
+        ).exit_code
+        != 0
+    )
     assert [c.active for c in list_callers(env.admin) if c.caller_id == "core-banking"] == [False]
     with env.admin.connect() as c:
         rows = c.execute(
@@ -237,6 +335,7 @@ def test_cli_callers_lifecycle_and_audit(
         ("caller_added", "core-banking"),
         ("caller_disabled", "core-banking"),
     ]
+    assert '"by": "op"' in rows[0][2] and '"reason": "offboard"' in rows[1][2]
     assert all(printed not in r[2] and hash_key(printed) not in r[2] for r in rows)
     assert hash_key(printed) in c_hash(env)
 
