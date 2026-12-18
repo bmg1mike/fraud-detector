@@ -18,6 +18,7 @@ from redis.backoff import NoBackoff
 from redis.retry import Retry
 from sqlalchemy import Engine, text
 
+from fraud import metrics
 from fraud.config import Settings
 from fraud.db.repo import iter_events
 from fraud.profiles.events import LabelEvent, OutcomeEvent
@@ -232,17 +233,23 @@ def load_profile(
         if store.is_ready():
             cached = store.get(sender)
             if cached is not None:
+                metrics.profile_source("redis")
                 return cached
             cache_miss = True
     except ProfileUnavailable:
-        log.warning("redis unavailable; using db fallback", extra={"sender": sender})
+        log.warning("redis unavailable; using db fallback", extra={"sender_account_id": sender})
     # DB path runs once, outside the Redis handler: its errors/timeouts must propagate.
-    profile = _from_db(engine, sender, cfg, as_of)
+    try:
+        profile = _from_db(engine, sender, cfg, as_of)
+    except ProfileUnavailable:
+        metrics.profile_source("unavailable")
+        raise
+    metrics.profile_source("db_fallback")
     if cache_miss and (profile.n_prior > 0 or profile.confirmed_fraud_at is not None):
         try:
             store.put_if_absent(profile)
         except ProfileUnavailable:
-            log.warning("profile write-back failed", extra={"sender": sender})
+            log.warning("profile write-back failed", extra={"sender_account_id": sender})
     return profile
 
 

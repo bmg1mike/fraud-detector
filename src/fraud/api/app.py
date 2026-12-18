@@ -24,9 +24,11 @@ from fraud.api.middleware import (
     install_uvicorn_log_filter,
 )
 from fraud.api.routes_health import router as health_router
+from fraud.api.routes_metrics import router as metrics_router
 from fraud.api.routes_score import router as score_router
 from fraud.api.routes_transactions import router as transactions_router
 from fraud.config import Settings
+from fraud.logging_config import configure_logging
 from fraud.model.scorer import ModelUnavailable
 from fraud.runtime_config import warn_if_no_active_block_rule
 
@@ -62,10 +64,12 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        cfg = (services.settings if services else None) or settings or Settings()
+        configure_logging(cfg.log_level)  # once, at startup (idempotent); includes the filters
         install_log_context()
         install_uvicorn_log_filter()
         svc = services or build_services(
-            settings or Settings(),
+            cfg,
             engine=engine,
             redis_client=redis,
         )
@@ -86,6 +90,7 @@ def create_app(
     app.include_router(score_router)
     app.include_router(transactions_router)
     app.include_router(health_router)
+    app.include_router(metrics_router)
     return app
 
 

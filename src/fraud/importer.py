@@ -15,6 +15,7 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy import Engine
 
+from fraud import metrics
 from fraud.api.schemas import ScoreRequest
 from fraud.audit import AuditRecord
 from fraud.config import Settings
@@ -188,6 +189,7 @@ def import_history(
                 "could not write the import failure audit row", extra={"caller_id": caller_id}
             )
         raise
+    metrics.import_rows(report.inserted, report.duplicates, report.rejected_total)
     return report
 
 

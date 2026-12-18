@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
+from fraud import metrics
 from fraud.config import Settings
 from fraud.db import repo
 from fraud.domain import Outcome, Transaction
@@ -101,6 +102,7 @@ def reconcile_unapplied(
             failed += 1
     removals, rem_failed = _sweep_removals(engine, store, settings, cutoff)
     labels, lab_failed = _sweep_labels(engine, store, settings)
+    metrics.reconcile_run(ok, failed + rem_failed + lab_failed, removals, labels)
     return ReconcileReport(
         applied=ok,
         failed=failed + rem_failed + lab_failed,

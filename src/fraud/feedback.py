@@ -23,6 +23,7 @@ from datetime import datetime
 
 from sqlalchemy import Engine
 
+from fraud import metrics
 from fraud.audit import AuditRecord
 from fraud.config import Settings
 from fraud.db import repo
@@ -61,6 +62,7 @@ def record_label(
         sender = stored.txn.sender_account_id
         if not repo.has_label(conn, transaction_id, label, reported_by, reported_at, note):
             repo.insert_label(conn, transaction_id, label, reported_by, reported_at, note)
+            metrics.label_received(label.value)
             repo.insert_audit(
                 conn,
                 AuditRecord(

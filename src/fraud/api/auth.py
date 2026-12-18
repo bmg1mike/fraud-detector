@@ -19,8 +19,8 @@
   so a dead Redis adds no per-request latency.
 * **Failed authentication attempts are not rate-limited by the app**; the ingress/WAF must do it.
 * Known gap (ruling R4/H12): callers have no scopes; any active caller may use every ``/v1`` route.
-* Health endpoints are unauthenticated. Whether the Task 19 metrics endpoint needs a key is
-  decided there (it should be reachable only from the monitoring network).
+* Health endpoints are unauthenticated. ``/metrics`` has its own optional bearer token
+  (``FRAUD_METRICS_TOKEN``); see ``routes_metrics``.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from fastapi import Request
 from sqlalchemy import Engine, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from fraud import metrics
 from fraud.api.deps import Services, get_services
 from fraud.api.errors import RETRY_AFTER_SECONDS, ApiError
 from fraud.audit import AuditRecord
@@ -148,6 +149,7 @@ def _bearer(request: Request) -> str | None:
 def _within_limit(services: Services, auth: Authenticator, caller: Caller) -> bool:
     """Fixed one-second window per caller. Fails open when Redis is unavailable."""
     if not auth.limiter_allowed_to_try():
+        metrics.fail_open("rate_limiter")
         return True
     key = f"ratelimit:{caller.caller_id}:{int(services.clock())}"
     try:
@@ -156,6 +158,7 @@ def _within_limit(services: Services, auth: Authenticator, caller: Caller) -> bo
             pipe.expire(key, 2)
             count = int(pipe.execute()[0])
     except (redis.RedisError, OSError) as e:
+        metrics.fail_open("rate_limiter")
         if auth.trip_limiter_breaker():
             log.warning(
                 "rate limiter unavailable; allowing requests",
@@ -179,10 +182,12 @@ def authenticate(request: Request) -> str:
         )
     key = _bearer(request)
     if key is None:
+        metrics.auth_failure("missing")
         raise _unauthorized()
     try:
         caller = auth.resolve(hash_key(key))
     except AuthUnavailable:
+        metrics.auth_failure("unavailable")
         raise ApiError(
             503,
             "scoring_unavailable",  # same code as any other 503: callers apply their fallback
@@ -190,10 +195,13 @@ def authenticate(request: Request) -> str:
             headers={"Retry-After": RETRY_AFTER_SECONDS},
         ) from None
     if caller is None:
+        metrics.auth_failure("invalid")
         raise _unauthorized()
     if not caller.active:
+        metrics.auth_failure("inactive")
         raise ApiError(403, "forbidden", "Caller is not allowed.")
     if not _within_limit(services, auth, caller):
+        metrics.rate_limited()
         raise ApiError(
             429,
             "rate_limited",

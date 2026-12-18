@@ -15,6 +15,7 @@ from typing import Any
 import lightgbm as lgb
 import numpy as np
 
+from fraud import metrics
 from fraud.config import RuntimeConfig, Settings
 from fraud.features.definitions import FEATURE_ORDER, FEATURE_SET_VERSION, FeatureVector
 from fraud.runtime_config import ConfigStore
@@ -178,10 +179,12 @@ class ModelProvider:
                 if m is None:
                     failed = self._active_fail.get(v)
                     if failed is not None and self._clock() < failed[0]:
+                        metrics.model_negative_cache_hit()
                         raise ModelUnavailable(failed[1])
                     try:
                         m = self._load(v)
                     except ModelUnavailable as e:
+                        metrics.model_load_failed("active")
                         ttl = self._settings.config_refresh_seconds
                         self._active_fail[v] = (self._clock() + ttl, str(e))
                         raise
@@ -227,6 +230,7 @@ class ModelProvider:
                 first = v not in self._shadow_failed
                 self._shadow_failed.add(v)
             if first:
+                metrics.model_load_failed("shadow")
                 log.warning("shadow model %s failed to load; shadow disabled", v, exc_info=True)
             return None
 

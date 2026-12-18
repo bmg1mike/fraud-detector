@@ -10,6 +10,7 @@ from typing import Any
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from fraud import metrics
 from fraud.api.errors import request_id_var, safe_request_id
 
 access_log = logging.getLogger("fraud.access")
@@ -89,15 +90,20 @@ class RequestContextMiddleware:
         try:
             await self.app(scope, receive, send_wrapper)
         finally:
-            # request_id comes from the log-record factory (it must not be passed in extra)
-            access_log.info(
+            elapsed = time.perf_counter() - t0
+            template = getattr(scope.get("route"), "path", None)
+            metrics.request_done(template if isinstance(template, str) else None, status, elapsed)
+            # request_id comes from the log-record factory (it must not be passed in extra).
+            # Scrapes are logged at DEBUG only: they are noise at INFO.
+            access_log.log(
+                logging.DEBUG if scope["path"] == "/metrics" else logging.INFO,
                 "request",
                 extra={
                     "method": scope["method"],
                     "path": _log_path(scope),
                     "status": status,
                     "caller_id": scope.get("state", {}).get("caller_id", "-"),
-                    "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                    "latency_ms": round(elapsed * 1000, 2),
                 },
             )
             request_id_var.reset(token)

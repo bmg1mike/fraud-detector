@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 if TYPE_CHECKING:
@@ -45,6 +46,11 @@ class Settings(BaseSettings):
     receiver_memory: int = 1000
     label_maturity_days: int = 30
     shadow_period_days: int = 14
+
+    metrics_token: SecretStr | None = None  # if set, GET /metrics requires this bearer token
+    metrics_backlog_age_seconds: int = 60  # a txn counts as unapplied after this long
+    metrics_backlog_cache_seconds: float = 15.0  # the backlog query runs at most this often
+    log_level: str = "INFO"
 
     payment_types: tuple[str, ...] = ("transfer", "card", "wallet", "bill", "withdrawal", "other")
     bank_timezone: str = "UTC"

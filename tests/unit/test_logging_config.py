@@ -1,0 +1,122 @@
+"""Structured JSON logging: shape, redaction, exception text (Task 19). Pure Python."""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+from collections.abc import Iterator
+
+import pytest
+
+from fraud.logging_config import JsonFormatter, RedactionFilter, configure_logging, reset_logging
+
+
+@pytest.fixture
+def capture() -> Iterator[tuple[logging.Logger, io.StringIO]]:
+    buf = io.StringIO()
+    h = logging.StreamHandler(buf)
+    h.setFormatter(JsonFormatter())
+    h.addFilter(RedactionFilter())
+    lg = logging.getLogger("fraud.test_json")
+    lg.setLevel(logging.DEBUG)
+    lg.propagate = False
+    lg.addHandler(h)
+    yield lg, buf
+    lg.removeHandler(h)
+
+
+def last(buf: io.StringIO) -> dict[str, object]:
+    out: dict[str, object] = json.loads(buf.getvalue().strip().splitlines()[-1])
+    return out
+
+
+def test_json_shape(capture: tuple[logging.Logger, io.StringIO]) -> None:
+    from fraud.api.errors import request_id_var
+    from fraud.api.middleware import install_log_context
+
+    install_log_context()  # what app startup does: stamps request_id on every record
+    token = request_id_var.set("req_1")
+    lg, buf = capture
+    lg.info(
+        "scored",
+        extra={
+            "caller_id": "bank-app",
+            "transaction_id": "t-1",
+            "decision": "allow",
+            "score": 3,
+            "latency_ms": 4.2,
+            "model_version": "m1",
+        },
+    )
+    request_id_var.reset(token)
+    rec = last(buf)
+    assert rec["request_id"] == "req_1"
+    assert {"ts", "level", "logger", "msg", "request_id", "caller_id"} <= set(rec)
+    assert rec["level"] == "INFO" and rec["logger"] == "fraud.test_json" and rec["msg"] == "scored"
+    assert rec["transaction_id"] == "t-1" and rec["score"] == 3 and rec["model_version"] == "m1"
+    assert str(rec["ts"]).endswith("Z")
+
+
+def test_redaction_drops_sensitive_keys(capture: tuple[logging.Logger, io.StringIO]) -> None:
+    lg, buf = capture
+    lg.info(
+        "x",
+        extra={
+            "amount": "250.00",
+            "receiver_account_id": "R-1",
+            "account": "A-1",
+            "sender": "S-1",
+            "api_key": "k",
+            "authorization": "Bearer abc",
+            "body": "{...}",
+            "password": "p",
+            "transaction_id": "t-9",
+            "sender_account_id": "S-9",
+        },
+    )
+    rec = last(buf)
+    for k in ("amount", "receiver_account_id", "account", "sender", "api_key", "authorization"):
+        assert k not in rec
+    assert "body" not in rec and "password" not in rec
+    raw = buf.getvalue()
+    assert "250.00" not in raw and "Bearer" not in raw and "R-1" not in raw
+    assert rec["transaction_id"] == "t-9" and rec["sender_account_id"] == "S-9"
+
+
+def test_unlisted_extras_are_dropped(capture: tuple[logging.Logger, io.StringIO]) -> None:
+    lg, buf = capture
+    lg.info("x", extra={"surprise": "value"})
+    assert "surprise" not in last(buf)
+
+
+def test_exception_has_type_and_stack_but_no_message(
+    capture: tuple[logging.Logger, io.StringIO],
+) -> None:
+    lg, buf = capture
+    try:
+        raise ValueError("secret amount 250.00 for account S-1")
+    except ValueError:
+        lg.exception("boom")
+    rec = last(buf)
+    assert rec["exc_type"] == "ValueError"
+    assert isinstance(rec["stack"], list) and rec["stack"]
+    assert "250.00" not in buf.getvalue() and "S-1" not in buf.getvalue()
+
+
+def test_configure_logging_is_explicit_and_idempotent(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        configure_logging("INFO")
+        configure_logging("INFO")
+        added = [h for h in root.handlers if h not in before]
+        assert len(added) == 1
+        logging.getLogger("fraud.cfg").info("hello", extra={"transaction_id": "t-2"})
+        line = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert line["msg"] == "hello" and line["transaction_id"] == "t-2"
+    finally:
+        reset_logging()
+    assert list(root.handlers) == before

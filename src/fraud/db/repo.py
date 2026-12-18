@@ -513,8 +513,20 @@ def list_unapplied(conn: Connection, older_than: datetime) -> list[str]:
     return list(rows.scalars())
 
 
+def count_unapplied(conn: Connection, older_than: datetime) -> int:
+    """How many transactions are unapplied and received before the cutoff (partial index)."""
+    n = conn.execute(
+        select(func.count()).where(
+            transactions.c.profile_applied == false(),
+            transactions.c.received_at < older_than,
+        )
+    ).scalar_one()
+    return int(n)
+
+
 __all__ = [
     "AmountOutOfRangeError",
+    "count_unapplied",
     "StoredTransaction",
     "TxnState",
     "get_transaction",
