@@ -87,6 +87,7 @@ def record_label(
             at = max(reported_at, stored.txn.timestamp)
             store.update(sender, lambda p: p.mark_confirmed_fraud(at))
         except Exception as e:
+            metrics.profile_update_failed("feedback")
             log.warning(
                 "profile fraud mark failed; repeat the label or rebuild profiles",
                 extra={"transaction_id": transaction_id, "error": type(e).__name__},
@@ -149,6 +150,7 @@ def record_outcome(
             try:
                 remove_spend_locked(engine, store, settings or store.settings, conn, state)
             except Exception as e:
+                metrics.profile_update_failed("outcome")
                 log.warning(
                     "profile spend removal failed; repeat the outcome or run reconcile",
                     extra={"transaction_id": transaction_id, "error": type(e).__name__},

@@ -5,6 +5,10 @@ One JSON object per line on stdout: ``ts``, ``level``, ``logger``, ``msg``, ``re
 key that looks sensitive (amounts, account/sender/receiver details, keys, tokens, bodies).
 Exceptions are logged as ``exc_type`` + a stack of ``file:line:function`` frames and NEVER the
 exception message: database and Redis messages can echo bound parameters, hosts or amounts.
+
+NOT redacted: the message text (``msg``/``args``). Redaction and the whitelist apply to extra
+record ATTRIBUTES only. Convention (guarded by a test): never put amounts, receivers, keys or
+passwords into a log message or its arguments.
 """
 
 from __future__ import annotations

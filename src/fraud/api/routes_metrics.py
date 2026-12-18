@@ -21,6 +21,7 @@ from typing import Annotated
 from anyio import to_thread
 from fastapi import APIRouter, Depends, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from sqlalchemy import text
 
 from fraud import metrics
 from fraud.api.deps import Services, get_services
@@ -32,24 +33,34 @@ router = APIRouter()
 
 
 class _Backlog:
+    """Single-flight, cached backlog query: while one runs (or the cache is fresh) other
+    scrapes return the cached gauge value without touching the database."""
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._at = float("-inf")
+        self._running = False
 
     def refresh(self, services: Services) -> None:
         s = services.settings
         with self._lock:
-            now = time.monotonic()
-            if now - self._at < s.metrics_backlog_cache_seconds:
+            if self._running or time.monotonic() - self._at < s.metrics_backlog_cache_seconds:
                 return
-            self._at = now
+            self._running = True
         cutoff = datetime.now(UTC) - timedelta(seconds=s.metrics_backlog_age_seconds)
         try:
-            with services.engine.connect() as conn:
+            with services.engine.begin() as conn:
+                conn.execute(
+                    text(f"SET LOCAL statement_timeout = {int(s.metrics_backlog_timeout_ms)}")
+                )
                 metrics.set_backlog(repo.count_unapplied(conn, cutoff))
         except Exception as e:
             metrics.set_backlog(None)
             log.warning("backlog gauge query failed", extra={"error": type(e).__name__})
+        finally:
+            with self._lock:
+                self._running = False
+                self._at = time.monotonic()
 
 
 def _pool_in_use(services: Services) -> None:

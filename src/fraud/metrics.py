@@ -15,12 +15,20 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 
-from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+from prometheus_client import (
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    GCCollector,
+    Histogram,
+    ProcessCollector,
+)
 
 REGISTRY = CollectorRegistry(auto_describe=True)
+ProcessCollector(registry=REGISTRY)
+GCCollector(registry=REGISTRY)
 
 MAX_RULE_LABELS = 100
-MAX_VERSION_LABELS = 20
 
 STAGES = ("validate", "profile", "features", "rules", "model", "persist", "profile_update")
 DECISIONS = ("allow", "flag", "block")
@@ -98,6 +106,7 @@ PROFILE_FALLBACK = Counter(
 PROFILE_UPDATE_FAILURES = Counter(
     "fraud_profile_update_failures_total",
     "Profile updates that failed after the decision was committed (left for reconcile).",
+    ["source"],
     registry=REGISTRY,
 )
 UNAPPLIED_BACKLOG = Gauge(
@@ -245,8 +254,10 @@ def profile_source(source: str) -> None:
     _safe(go)
 
 
-def profile_update_failed() -> None:
-    _safe(PROFILE_UPDATE_FAILURES.inc)
+def profile_update_failed(source: str = "scoring") -> None:
+    """``source`` is one of scoring|feedback|outcome (anything else becomes ``other``)."""
+    s = source if source in ("scoring", "feedback", "outcome") else "other"
+    _safe(lambda: PROFILE_UPDATE_FAILURES.labels(s).inc())
 
 
 def note_versions(model: str, shadow: str | None, config_version: int) -> None:

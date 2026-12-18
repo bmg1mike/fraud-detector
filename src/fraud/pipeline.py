@@ -212,6 +212,19 @@ class ScoringService:
         decision: Decision,
     ) -> None:
         """Metrics for a newly scored transaction (never raises, never labels with ids)."""
+        try:
+            self._record_decision_unsafe(result, rule_eval, shadow_score, cfg, decision)
+        except Exception as e:  # nothing after the DB commit may fail the request
+            log.warning("decision metrics failed", extra={"error": type(e).__name__})
+
+    def _record_decision_unsafe(
+        self,
+        result: ScoreResult,
+        rule_eval: RuleEvaluation,
+        shadow_score: int | None,
+        cfg: RuntimeConfig,
+        decision: Decision,
+    ) -> None:
         metrics.score_observed(result.score, decision.value, result.decision_source.value)
         for hit in rule_eval.fired:
             metrics.rule_hit(hit.rule_id, "active")

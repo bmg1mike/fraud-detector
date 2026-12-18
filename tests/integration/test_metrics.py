@@ -103,13 +103,13 @@ def test_profile_update_failure_and_redis_outage_metrics(
 
             return boom
 
-    fails = value("fraud_profile_update_failures_total")
+    fails = value("fraud_profile_update_failures_total", source="scoring")
     fb = value("fraud_profile_fallback_total")
     failopen = value("fraud_fail_open_total", component="rate_limiter")
     monkeypatch.setattr(env.store, "_r", Broken())
     r = post(client, body(transaction_id="out-1", sender_account_id="S-out"))
     assert r.status_code == 200  # DB fallback, limiter fails open, update swallowed
-    assert value("fraud_profile_update_failures_total") == fails + 1
+    assert value("fraud_profile_update_failures_total", source="scoring") == fails + 1
     assert value("fraud_profile_fallback_total") >= fb + 1
     assert value("fraud_fail_open_total", component="rate_limiter") >= failopen + 1
 
@@ -159,32 +159,106 @@ def test_metrics_not_in_access_log_at_info(
     assert "/metrics" not in paths and "/v1/transactions/score" in paths
 
 
+def label_values(text_: str) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for ln in series(text_):
+        for k, v in re.findall(r'(\w+)="([^"]*)"', ln):
+            if k not in ("le", "version", "rule_id", "quantile"):
+                out.setdefault(k, set()).add(v)
+    return out
+
+
 def test_cardinality_is_bounded_under_fuzzing(client: TestClient) -> None:
     rnd = random.Random(7)
 
     def junk(n: int) -> str:
         return "".join(rnd.choice(string.ascii_letters + string.digits) for _ in range(n))
 
-    def fuzz(n: int) -> None:
-        for _ in range(n):
-            p = rnd.choice(
-                [
-                    f"/{junk(12)}",
-                    f"/v1/{junk(6)}/{junk(6)}",
-                    f"/v1/transactions/{junk(16)}",
-                    f"/v1/transactions/{junk(16)}/feedback",
-                    f"/v1/transactions/{junk(16)}/outcome",
-                ]
-            )
-            client.request(rnd.choice(["GET", "POST", "DELETE"]), p)
-            post(client, body(transaction_id=junk(12), sender_account_id=junk(9)))
+    paths = [
+        lambda: f"/{junk(12)}",
+        lambda: f"/v1/{junk(6)}/{junk(6)}",
+        lambda: f"/v1/transactions/{junk(16)}",
+        lambda: f"/v1/transactions/{junk(16)}/feedback",
+        lambda: f"/v1/transactions/{junk(16)}/outcome",
+    ]
+    methods = ["GET", "POST", "DELETE"]
 
-    fuzz(120)  # warm every legitimate (route, status) series
-    base = len(series(client.get("/metrics").text))
-    fuzz(400)  # random ids/paths must not create ANY new series
-    after = len(series(client.get("/metrics").text))
-    assert after == base, (base, after)
-    assert 'endpoint="unmatched"' in client.get("/metrics").text
+    def one(p: Any, m: str) -> None:
+        client.request(m, p())
+        post(client, body(transaction_id=junk(12), sender_account_id=junk(9)))
+
+    for p in paths:  # explicitly warm every (path shape, method) the fuzzer can reach
+        for m in methods:
+            one(p, m)
+    client.get("/metrics")  # the scrape itself becomes a series only after it was served
+    first = client.get("/metrics")
+    assert first.status_code == 200
+    base_series = len(series(first.text))
+    base_labels = label_values(first.text)
+    for _ in range(400):
+        one(rnd.choice(paths), rnd.choice(methods))
+    text_ = client.get("/metrics").text
+    assert label_values(text_) == base_labels
+    assert len(series(text_)) == base_series
+    assert "unmatched" in base_labels["endpoint"]
+    assert all(not re.fullmatch(r"[A-Za-z0-9]{16}", e) for e in base_labels["endpoint"])
+
+
+def test_feedback_and_outcome_profile_failures_are_counted(
+    env: Env, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    post(client, body(transaction_id="ff-1", sender_account_id="S-ff"))
+    post(client, body(transaction_id="ff-2", sender_account_id="S-ff2"))
+
+    class Broken:
+        def __getattr__(self, name: str) -> Any:
+            def boom(*a: Any, **k: Any) -> Any:
+                raise redis.ConnectionError("down")
+
+            return boom
+
+    fb = value("fraud_profile_update_failures_total", source="feedback")
+    oc = value("fraud_profile_update_failures_total", source="outcome")
+    monkeypatch.setattr(env.store, "_r", Broken())
+    r = client.post(
+        "/v1/transactions/ff-1/feedback",
+        json={"label": "fraud", "reported_by": "analyst", "reported_at": body()["timestamp"]},
+    )
+    assert r.status_code in (200, 202), r.text
+    assert value("fraud_profile_update_failures_total", source="feedback") == fb + 1
+    r = client.post(
+        "/v1/transactions/ff-2/outcome",
+        json={"outcome": "declined", "occurred_at": body()["timestamp"]},
+    )
+    assert r.status_code in (200, 202), r.text
+    assert value("fraud_profile_update_failures_total", source="outcome") == oc + 1
+
+
+def test_backlog_refresh_is_single_flight(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time as _time
+
+    from fraud.api import routes_metrics
+    from fraud.db import repo
+
+    calls: list[int] = []
+    real = repo.count_unapplied
+
+    def slow(conn: Any, cutoff: Any) -> int:
+        calls.append(1)
+        _time.sleep(0.5)
+        return real(conn, cutoff)
+
+    monkeypatch.setattr(routes_metrics.repo, "count_unapplied", slow)
+    svc = services(env)
+    svc.settings = env.settings.model_copy(update={"metrics_backlog_cache_seconds": 0})
+    backlog = routes_metrics._Backlog()
+    threads = [threading.Thread(target=backlog.refresh, args=(svc,)) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(calls) == 1
 
 
 def test_logs_for_scoring_flow_are_json_without_secrets(

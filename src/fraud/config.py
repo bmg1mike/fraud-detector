@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     metrics_token: SecretStr | None = None  # if set, GET /metrics requires this bearer token
     metrics_backlog_age_seconds: int = 60  # a txn counts as unapplied after this long
     metrics_backlog_cache_seconds: float = 15.0  # the backlog query runs at most this often
+    metrics_backlog_timeout_ms: int = 2000  # statement timeout of the backlog query
     log_level: str = "INFO"
 
     payment_types: tuple[str, ...] = ("transfer", "card", "wallet", "bill", "withdrawal", "other")

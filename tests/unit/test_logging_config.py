@@ -120,3 +120,30 @@ def test_configure_logging_is_explicit_and_idempotent(
     finally:
         reset_logging()
     assert list(root.handlers) == before
+
+
+def test_no_sensitive_words_interpolated_into_log_messages() -> None:
+    """Message text is not redacted, so guard the convention: no logger call may format
+    amount/receiver/authorization/api_key/password into its message or args."""
+    import pathlib
+    import re
+
+    bad = re.compile(r"amount|receiver|authorization|api_key|password", re.IGNORECASE)
+    call = re.compile(
+        r"\b(?:log|logger|access_log)\.(?:debug|info|warning|error|exception|critical)\("
+    )
+    offenders = []
+    for path in pathlib.Path("src/fraud").rglob("*.py"):
+        text = path.read_text()
+        for m in call.finditer(text):
+            depth, i = 0, m.end() - 1
+            while i < len(text):
+                depth += {"(": 1, ")": -1}.get(text[i], 0)
+                if depth == 0:
+                    break
+                i += 1
+            stmt = text[m.start() : i + 1]
+            head = stmt.split("extra=")[0]  # extras are whitelisted/redacted; message+args are not
+            if bad.search(head):
+                offenders.append(f"{path}: {head[:80]!r}")
+    assert not offenders, offenders
