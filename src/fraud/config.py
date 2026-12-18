@@ -31,6 +31,13 @@ class Settings(BaseSettings):
     db_pool_size: int = 10
     db_max_overflow: int = 10
     db_pool_timeout_seconds: float = 2.0
+    # API engine only (spec §13 #11: a hung database must not hang the hot path). The admin CLI
+    # engine keeps the server defaults: imports, rebuilds and training run long statements.
+    db_connect_timeout_seconds: int = 2
+    db_tcp_user_timeout_ms: int = 3000  # drop a connection whose sent data stays unacknowledged
+    db_statement_timeout_ms: int = 1000  # session default; the DB fallback sets its own 30 ms
+    score_deadline_ms: int = 500  # a scoring call not finished by then is answered 503
+    auth_refresh_timeout_ms: int = 200  # wait for a caller-table refresh, then use the stale one
     config_refresh_seconds: int = 5
     auth_cache_seconds: int = 30  # a disabled caller keeps working for up to this long
     auth_stale_max_seconds: int = 300  # serve an expired cache entry this long if the DB is down

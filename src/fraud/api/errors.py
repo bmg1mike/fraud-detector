@@ -24,6 +24,7 @@ from fraud.db.repo import AmountOutOfRangeError
 from fraud.model.scorer import ModelUnavailable
 from fraud.pipeline import IdempotencyConflict, InvalidTransaction, TransactionImported
 from fraud.profiles.store import ProfileUnavailable
+from fraud.runtime_config import ConfigUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -172,6 +173,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ProfileUnavailable)
     @app.exception_handler(ModelUnavailable)
+    @app.exception_handler(ConfigUnavailable)
     async def _scoring_unavailable(request: Request, exc: Exception) -> JSONResponse:
         log.warning("scoring unavailable", extra={"error": type(exc).__name__})
         return _unavailable(request)

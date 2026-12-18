@@ -219,11 +219,33 @@ When Redis returns **with** its data, reconcile catches up. If it returns **empt
 `fraud profiles rebuild` (until then every request uses the fallback: watch p95).
 
 **Postgres down.** Scoring returns 503 at once (connection refused); readiness fails; known
-callers keep authenticating from the cache for up to 300 s. **Postgres hung** (accepts connections
-but never answers, e.g. storage stall): requests **wait** — there is no client-side query timeout
-on the hot path (known gap found in Task 21). Fail over the database; restart API containers if
-threads pile up (`fraud_db_pool_in_use` at 20 → new requests are shed with 503 `overloaded` after
-`FRAUD_DB_POOL_TIMEOUT_SECONDS`).
+callers keep authenticating from the cache for up to 300 s.
+
+**Postgres hung** (accepts connections but never answers, e.g. a storage stall or a network
+black hole). Every scoring call has a deadline, `FRAUD_SCORE_DEADLINE_MS` (500 ms): past it the
+caller gets **503** `scoring_unavailable` with `Retry-After` and
+`fraud_fail_closed_total{reason="deadline"}` is incremented. The worker thread is abandoned, not
+killed: it ends when the database answers or the connection's own timeouts drop it, and because
+the deadline has passed it **stores nothing** (no decision, no profile update). Other bounds:
+- caller authentication: one request refreshes the caller cache and waits at most
+  `FRAUD_AUTH_REFRESH_TIMEOUT_MS` (200 ms); all others use the cached callers meanwhile (up to
+  `FRAUD_AUTH_STALE_MAX_SECONDS`); runtime config likewise keeps serving the cached version;
+- `/health/ready` answers within ~1 s (`not_ready`, unfinished checks reported as `timeout`);
+- API connections: `connect_timeout` 2 s, TCP keepalives (5 s idle, 2 s interval, 3 probes),
+  `tcp_user_timeout` 3 s, and per-session `statement_timeout` 1 s
+  (`FRAUD_DB_STATEMENT_TIMEOUT_MS`), `lock_timeout` 1 s and
+  `idle_in_transaction_session_timeout` 10 s. The admin CLI and the reconcile job do not use these
+  (long-running jobs keep the server defaults).
+Feedback, outcome and `GET /v1/transactions/{id}` have **no** deadline: during a stall they wait
+(bounded only by the connection timeouts above, which a stalled-but-acknowledging peer does not
+trigger). While the database is stalled, abandoned threads can hold up to `pool_size + max_overflow` (20)
+connections (`fraud_db_pool_in_use` at 20); they are released when the stall ends. Fail over the
+database; no API restart is needed afterwards.
+
+**Retry after a 503 (FR-4).** A call that passed its last check just before the deadline may
+still have stored its decision although the caller got 503. A retry with the same
+`transaction_id` and payload then returns that **stored** result (idempotency), never a second
+decision. Callers must therefore retry with the same `transaction_id`, not a new one.
 
 ## 10. Backup and restore
 
@@ -335,7 +357,6 @@ The bank's retention policy is not yet supplied (spec §14). Until it is: keep e
 | H3 | `fraud thresholds recommend --from-live` not built | set thresholds from live flag/block rates by hand |
 | — | Fixed-window rate limiter admits up to 2× the rate across a window boundary | size `--rate` accordingly |
 | — | Failed authentication is not rate limited in the app | ingress/WAF throttling |
-| — | Hung Postgres is not bounded on the hot path (§9) | DB failover; pool saturation alert |
 | — | Uvicorn runs one worker per container (per-process metrics) | scale horizontally |
 
 The acceptance suite keeps these visible: `tests/acceptance/test_known_gaps.py` (strict xfail or

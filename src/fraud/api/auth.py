@@ -12,6 +12,11 @@
   instance. If a refresh fails, the previous snapshot keeps serving for up to
   ``auth_stale_max_seconds`` (so revocation lag can reach that during a DB outage); with no usable
   snapshot the request gets 503 ``scoring_unavailable``.
+* A hung database never holds requests (spec §13 #11): while one refresh is in flight, other
+  requests do not wait for the lock, they use the stale snapshot (within
+  ``auth_stale_max_seconds``). The refreshing request waits at most ``auth_refresh_timeout_ms``
+  (the refresh runs in an abandoned worker thread) and then uses the stale snapshot too. Only
+  with no usable snapshot (cold start) do requests wait, at most that long, for the refresh.
 * Rate limit: Redis ``INCR ratelimit:{caller}:{epoch_second}`` with a 2 s expiry. Over the caller's
   ``rate_limit_per_sec`` -> 429. **It fails open** (ruling R8): if Redis is down or slow the
   request is allowed and a ``rate_limiter_unavailable`` warning with the caller_id is logged
@@ -33,7 +38,9 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import anyio
 import redis
+from anyio import to_thread
 from fastapi import Request
 from sqlalchemy import Engine, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -74,6 +81,7 @@ class Authenticator:
         self._ttl = settings.auth_cache_seconds
         self._stale_max = settings.auth_stale_max_seconds
         self._breaker_seconds = settings.ratelimit_breaker_seconds
+        self._cold_wait = settings.auth_refresh_timeout_ms / 1000
         self._clock = clock
         self._lock = threading.Lock()
         self._snapshot: dict[str, Caller] | None = None
@@ -81,32 +89,50 @@ class Authenticator:
         self._next_try = 0.0
         self._limiter_skip_until = 0.0
 
-    def resolve(self, key_hash: str) -> Caller | None:
-        return self._current().get(key_hash)
+    def resolve(self, key_hash: str, *, refresh: bool = True) -> Caller | None:
+        """The caller for ``key_hash``. With ``refresh=False`` no database access is ever made:
+        the current snapshot is used if still usable (fresh or stale), else AuthUnavailable."""
+        return self._current(refresh).get(key_hash)
+
+    def fresh(self) -> bool:
+        """True if the snapshot is fresh (``resolve`` would not touch the database)."""
+        return self._fresh(self._clock())
 
     def _fresh(self, now: float) -> bool:
         return self._snapshot is not None and now - self._loaded_at < self._ttl
 
-    def _current(self) -> dict[str, Caller]:
+    def _usable(self, now: float) -> bool:
+        return self._snapshot is not None and now - self._loaded_at < self._stale_max
+
+    def _current(self, refresh: bool = True) -> dict[str, Caller]:
         now = self._clock()
         snap = self._snapshot
         if snap is not None and self._fresh(now):
             return snap
-        with self._lock:  # single flight: waiters re-check after the leader refreshed
-            now = self._clock()
-            if self._snapshot is not None and self._fresh(now):
-                return self._snapshot
-            if now >= self._next_try:
-                try:
-                    self._snapshot = self._load_all()
-                    self._loaded_at = now
+        # Single flight. A waiter never queues behind an in-flight refresh while a usable stale
+        # snapshot exists; with none (cold start) it waits a bounded time for the leader.
+        if refresh and (
+            self._lock.acquire(blocking=False)
+            or (not self._usable(now) and self._lock.acquire(timeout=self._cold_wait))
+        ):
+            try:
+                now = self._clock()
+                if self._snapshot is not None and self._fresh(now):
                     return self._snapshot
-                except (SQLAlchemyError, OSError) as e:
-                    log.warning("auth refresh failed", extra={"error": type(e).__name__})
-                    self._next_try = now + self._RETRY_AFTER_FAILURE
-            if self._snapshot is not None and now - self._loaded_at < self._stale_max:
-                return self._snapshot
-            raise AuthUnavailable
+                if now >= self._next_try:
+                    try:
+                        self._snapshot = self._load_all()
+                        self._loaded_at = now
+                        return self._snapshot
+                    except (SQLAlchemyError, OSError) as e:
+                        log.warning("auth refresh failed", extra={"error": type(e).__name__})
+                        self._next_try = now + self._RETRY_AFTER_FAILURE
+            finally:
+                self._lock.release()
+        snap = self._snapshot
+        if snap is not None and self._usable(self._clock()):
+            return snap
+        raise AuthUnavailable
 
     def _load_all(self) -> dict[str, Caller]:
         with self.engine.connect() as conn:
@@ -172,7 +198,21 @@ def _within_limit(services: Services, auth: Authenticator, caller: Caller) -> bo
     return count <= caller.rate_limit_per_sec
 
 
-def authenticate(request: Request) -> str:
+async def _resolve(auth: Authenticator, key_hash: str, timeout: float) -> Caller | None:
+    """Resolve without ever holding the request on a hung database (spec §13 #11)."""
+    if auth.fresh():  # a dict lookup: no I/O, no thread hop
+        return auth.resolve(key_hash, refresh=False)
+    try:
+        with anyio.fail_after(timeout):
+            return await to_thread.run_sync(auth.resolve, key_hash, abandon_on_cancel=True)
+    except TimeoutError:
+        # The refresh is hung: it carries on in the abandoned thread; answer from the stale
+        # snapshot (no I/O) or AuthUnavailable.
+        log.warning("auth refresh timed out; using the cached callers", extra={"event": "auth"})
+        return auth.resolve(key_hash, refresh=False)
+
+
+async def authenticate(request: Request) -> str:
     """FastAPI dependency: returns the ``caller_id`` of an active, in-limit caller."""
     services = get_services(request)
     auth: Authenticator | None = getattr(request.app.state, "authenticator", None)
@@ -185,7 +225,9 @@ def authenticate(request: Request) -> str:
         metrics.auth_failure("missing")
         raise _unauthorized()
     try:
-        caller = auth.resolve(hash_key(key))
+        caller = await _resolve(
+            auth, hash_key(key), services.settings.auth_refresh_timeout_ms / 1000
+        )
     except AuthUnavailable:
         metrics.auth_failure("unavailable")
         raise ApiError(
@@ -200,7 +242,8 @@ def authenticate(request: Request) -> str:
     if not caller.active:
         metrics.auth_failure("inactive")
         raise ApiError(403, "forbidden", "Caller is not allowed.")
-    if not _within_limit(services, auth, caller):
+    # Redis I/O (bounded by its socket timeout and the breaker): off the event loop
+    if not await to_thread.run_sync(_within_limit, services, auth, caller):
         metrics.rate_limited()
         raise ApiError(
             429,

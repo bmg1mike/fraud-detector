@@ -12,13 +12,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import subprocess
-import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
-from _stack import BY, COMPOSE_FILE, REPO, Stack, compose, fraud, new_id
+from _stack import BY, COMPOSE_FILE, REPO, Stack, fraud, new_id
 
 from fraud.audit import canonical_json
 
@@ -183,28 +182,6 @@ def test_gap_failed_authentication_is_rate_limited(stack: Stack) -> None:
             )
             statuses.add(r.status_code)
     assert 429 in statuses, statuses
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="Found in Task 21: a HUNG Postgres (accepts TCP, never answers) is not bounded on the "
-    "hot path (no client-side query timeout); requests wait instead of returning 503. A STOPPED "
-    "Postgres returns 503 at once (acceptance 11).",
-)
-def test_gap_hung_database_returns_503_within_timeout(stack: Stack) -> None:
-    try:
-        compose("pause", "postgres", check=True)
-        t0 = time.monotonic()
-        try:
-            r = stack.score(stack.payload(), timeout=5)
-            status = r.status_code
-        except httpx.TimeoutException:
-            status = None
-        elapsed = time.monotonic() - t0
-    finally:
-        compose("unpause", "postgres")
-        stack.wait_ready()
-    assert status == 503 and elapsed < 2, (status, elapsed)
 
 
 @pytest.mark.skip(

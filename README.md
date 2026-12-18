@@ -140,6 +140,9 @@ the bank owns (spec §14) or still has to confirm.
 | `FRAUD_MAX_MODEL_REASONS` | `3` | |
 | `FRAUD_MAX_REQUEST_BYTES` | `16384` | |
 | `FRAUD_DB_POOL_SIZE` / `_MAX_OVERFLOW` / `_POOL_TIMEOUT_SECONDS` | `10` / `10` / `2.0` | also caps concurrent scoring |
+| `FRAUD_SCORE_DEADLINE_MS` | `500` | a scoring call not done by then gets 503 `scoring_unavailable` (spec §13 #11) |
+| `FRAUD_AUTH_REFRESH_TIMEOUT_MS` | `200` | wait for a caller-table refresh, then use the cached callers |
+| `FRAUD_DB_CONNECT_TIMEOUT_SECONDS` / `FRAUD_DB_TCP_USER_TIMEOUT_MS` / `FRAUD_DB_STATEMENT_TIMEOUT_MS` | `2` / `3000` / `1000` | API engine only (plus TCP keepalives, `lock_timeout` 1 s, `idle_in_transaction_session_timeout` 10 s); the CLI keeps server defaults |
 | `FRAUD_CONFIG_REFRESH_SECONDS` | `5` | config/model switches reach every container within this |
 | `FRAUD_AUTH_CACHE_SECONDS` / `FRAUD_AUTH_STALE_MAX_SECONDS` | `30` / `300` | |
 | `FRAUD_RATELIMIT_BREAKER_SECONDS` | `5.0` | limiter fails open this long after a Redis error |
@@ -210,5 +213,4 @@ and mitigations in [RUNBOOK §17](deploy/RUNBOOK.md#17-known-gaps-not-implemente
 - **M14** — no parallel replay for bank-scale training/rebuilds.
 - **H3** — `thresholds recommend --from-live` not built.
 - Fixed-window rate limiter (up to 2× at a window boundary); failed authentication is not rate
-  limited in the app (ingress/WAF); a hung Postgres is not bounded on the hot path; one worker
-  per container (scale by replicas).
+  limited in the app (ingress/WAF); one worker per container (scale by replicas).

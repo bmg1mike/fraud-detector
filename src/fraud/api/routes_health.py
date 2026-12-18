@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
+import anyio
 from anyio import to_thread
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -29,8 +30,11 @@ async def live() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def _checks(services: Services) -> dict[str, str]:
-    checks: dict[str, str] = {}
+READY_TIMEOUT_SECONDS = 1.0
+
+
+def _checks(services: Services, checks: dict[str, str]) -> dict[str, str]:
+    """Fills ``checks`` in place, so a caller that stops waiting still sees what completed."""
     try:
         with services.engine.connect() as conn:
             conn.execute(text("SELECT 1"))
@@ -56,7 +60,15 @@ def _checks(services: Services) -> dict[str, str]:
 async def ready(
     request: Request, services: Annotated[Services, Depends(get_services)]
 ) -> JSONResponse:
-    checks = await to_thread.run_sync(_checks, services)
+    # A hung dependency never holds the probe (spec §13 #11): the checks run in a worker thread
+    # that is abandoned after READY_TIMEOUT_SECONDS; whatever did not finish is "timeout".
+    checks: dict[str, str] = {}
+    try:
+        with anyio.fail_after(READY_TIMEOUT_SECONDS):
+            await to_thread.run_sync(_checks, services, checks, abandon_on_cancel=True)
+    except TimeoutError:
+        log.warning("readiness checks timed out", extra={"event": "readiness"})
+        checks = {k: checks.get(k, "timeout") for k in ("database", "model", "redis")}
     failing = [k for k in ("database", "model") if checks[k] != "ok"]
     if failing:
         return error_response(

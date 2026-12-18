@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -92,6 +93,10 @@ def _latest(conn: Connection) -> tuple[int, dict[str, Any]] | None:
     return None if row is None else (int(row[0]), dict(row[1]))
 
 
+class ConfigUnavailable(Exception):
+    """No runtime config is cached yet and none could be loaded in time."""
+
+
 def warn_if_no_active_block_rule(config: RuntimeConfig) -> None:
     """Startup check (R9): without an active block rule nothing can hard-block on rules."""
     if not has_active_block_rule(config.rules):
@@ -110,24 +115,43 @@ class ConfigStore:
         self._clock = clock
         self._cached: RuntimeConfig | None = None
         self._fetched_at = 0.0
+        self._lock = threading.Lock()  # one refresh at a time
 
     def current(self) -> RuntimeConfig:
+        """The cached config, refreshed every ``config_refresh_seconds``.
+
+        Single flight: while one refresh is in flight the others serve the cached config without
+        waiting (a hung database never holds them, spec §13 #11). With nothing cached yet
+        (start-up) they wait up to ``score_deadline_ms`` for it, then raise ConfigUnavailable."""
+        ttl = self._settings.config_refresh_seconds
         now = self._clock()
-        if self._cached is None or now - self._fetched_at > self._settings.config_refresh_seconds:
+        cached = self._cached
+        if cached is not None and now - self._fetched_at <= ttl:
+            return cached
+        if not self._lock.acquire(blocking=False):
+            if cached is not None:
+                return cached
+            if not self._lock.acquire(timeout=self._settings.score_deadline_ms / 1000):
+                raise ConfigUnavailable("runtime config is being loaded; try again")
+        try:
+            now = self._clock()
+            cached = self._cached
+            if cached is not None and now - self._fetched_at <= ttl:
+                return cached
             try:
                 with self._engine.connect() as conn:
                     latest = _latest(conn)
             except SQLAlchemyError:
-                if self._cached is None:
+                if cached is None:
                     raise
                 log.warning("config refresh failed; serving last good config", exc_info=True)
                 self._fetched_at = now  # short backoff: retry after config_refresh_seconds
-                return self._cached
-            self._cached = (
-                _to_config(0, _default_payload()) if latest is None else _to_config(*latest)
-            )
-            self._fetched_at = now
-        return self._cached
+                return cached
+            fresh = _to_config(0, _default_payload()) if latest is None else _to_config(*latest)
+            self._cached, self._fetched_at = fresh, now
+            return fresh
+        finally:
+            self._lock.release()
 
     @property
     def settings(self) -> Settings:

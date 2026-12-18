@@ -141,6 +141,12 @@ FAIL_OPEN = Counter(
     ["component"],
     registry=REGISTRY,
 )
+FAIL_CLOSED = Counter(
+    "fraud_fail_closed_total",
+    "Scoring requests refused with 503 because a dependency was too slow (reason=deadline).",
+    ["reason"],
+    registry=REGISTRY,
+)
 RECONCILE_RUNS = Counter("fraud_reconcile_runs_total", "Reconcile runs.", registry=REGISTRY)
 RECONCILE_ITEMS = Counter(
     "fraud_reconcile_items_total",
@@ -297,6 +303,10 @@ def auth_failure(reason: str) -> None:
 
 def fail_open(component: str) -> None:
     _safe(lambda: FAIL_OPEN.labels(component).inc())
+
+
+def fail_closed(reason: str) -> None:
+    _safe(lambda: FAIL_CLOSED.labels(reason if reason in ("deadline",) else "other").inc())
 
 
 def reconcile_run(applied: int, failed: int, removals: int, labels: int) -> None:

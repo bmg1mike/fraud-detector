@@ -65,7 +65,7 @@ class _Raises:
     def __init__(self, exc: Exception) -> None:
         self.exc = exc
 
-    def score(self, txn: Any, caller_id: str) -> Any:
+    def score(self, txn: Any, caller_id: str, deadline: float | None = None) -> Any:
         raise self.exc
 
 
@@ -313,9 +313,9 @@ def test_caller_id_comes_from_authenticate_dependency(env: Env) -> None:
     seen: list[str] = []
 
     class Spy:
-        def score(self, txn: Any, caller_id: str) -> Any:
+        def score(self, txn: Any, caller_id: str, deadline: float | None = None) -> Any:
             seen.append(caller_id)
-            return env.svc.score(txn, caller_id)
+            return env.svc.score(txn, caller_id, deadline)
 
     app = create_app(services=services(env, Spy()))
     with TestClient(app) as c:
@@ -435,13 +435,18 @@ def test_overload_returns_fast_503(env: Env) -> None:
     started, release = threading.Event(), threading.Event()
 
     class Blocker:
-        def score(self, txn: Any, caller_id: str) -> Any:
+        def score(self, txn: Any, caller_id: str, deadline: float | None = None) -> Any:
             started.set()
             release.wait(10)
             return env.svc.score(txn, caller_id)
 
     s = env.settings.model_copy(
-        update={"db_pool_size": 1, "db_max_overflow": 0, "db_pool_timeout_seconds": 0.3}
+        update={
+            "db_pool_size": 1,
+            "db_max_overflow": 0,
+            "db_pool_timeout_seconds": 0.3,
+            "score_deadline_ms": 30_000,  # this test is about the slot limit, not the deadline
+        }
     )
     sv = replace(services(env, Blocker()), settings=s)
     with TestClient(create_app(services=sv)) as c:

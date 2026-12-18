@@ -55,6 +55,10 @@ class TransactionImported(IdempotencyConflict):
     """The transaction_id exists as a bulk-imported row that was never scored."""
 
 
+class DeadlineExceeded(TimeoutError):
+    """The request's deadline passed before the decision was stored: nothing was persisted."""
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -79,20 +83,25 @@ class ScoringService:
         self._now = now
 
     # ------------------------------------------------------------------ public
-    def score(self, txn: Transaction, caller_id: str) -> ScoreResult:
-        """Score ``txn`` (spec §4); the whole call is timed in ``fraud_score_latency_seconds``."""
+    def score(self, txn: Transaction, caller_id: str, deadline: float | None = None) -> ScoreResult:
+        """Score ``txn`` (spec §4); the whole call is timed in ``fraud_score_latency_seconds``.
+
+        ``deadline`` is a ``time.monotonic()`` value: the API abandons a call that runs past it
+        and answers 503, so a call that reaches the persist step after it stores NOTHING and
+        raises DeadlineExceeded (the caller never received this decision)."""
         t0 = time.perf_counter()
         try:
-            return self._score(txn, caller_id)
+            return self._score(txn, caller_id, deadline)
         finally:
             metrics.score_call(time.perf_counter() - t0)
 
-    def _score(self, txn: Transaction, caller_id: str) -> ScoreResult:
+    def _score(self, txn: Transaction, caller_id: str, deadline: float | None) -> ScoreResult:
         """Score ``txn`` (spec §4), or return its stored result if it was already scored.
 
-        Raises InvalidTransaction, IdempotencyConflict, ProfileUnavailable or ModelUnavailable;
-        nothing is stored or applied to the profile when it raises. One RuntimeConfig snapshot
-        is read per request and used for rules, thresholds, model_can_block and both models.
+        Raises InvalidTransaction, IdempotencyConflict, ProfileUnavailable, ModelUnavailable or
+        DeadlineExceeded; nothing is stored or applied to the profile when it raises. One
+        RuntimeConfig snapshot is read per request and used for rules, thresholds,
+        model_can_block and both models.
         """
         t0 = time.perf_counter()
         marks: dict[str, float] = {}
@@ -172,7 +181,11 @@ class ScoringService:
                 txn, fv, rule_eval, result, cfg, out.contributions, caller_id
             ),
         )
-        # 10. persist transaction + result + audit in ONE DB transaction
+        # 10. persist transaction + result + audit in ONE DB transaction, unless the caller has
+        #     already been answered 503 (residual: a call that passes this check just before the
+        #     deadline can still be stored; a retry then gets that stored result, FR-4)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DeadlineExceeded(f"deadline passed before {txn.transaction_id} was stored")
         with self._engine.begin() as conn:
             inserted = repo.insert_scored(conn, txn, digest, caller_id, result, audit)
         mark("persist")
@@ -327,4 +340,10 @@ class ScoringService:
             )
 
 
-__all__ = ["IdempotencyConflict", "InvalidTransaction", "ScoringService", "TransactionImported"]
+__all__ = [
+    "DeadlineExceeded",
+    "IdempotencyConflict",
+    "InvalidTransaction",
+    "ScoringService",
+    "TransactionImported",
+]

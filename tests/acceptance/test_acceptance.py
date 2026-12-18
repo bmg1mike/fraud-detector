@@ -34,7 +34,9 @@ RULE_LIMIT_AMOUNT = "2000000.00"  # above AMOUNT_LIMIT_TRANSFER in rules.accepta
 # Override with FRAUD_ACCEPTANCE_LOAD_REQUESTS / FRAUD_ACCEPTANCE_LOAD_CONCURRENCY.
 LOAD_REQUESTS = int(os.environ.get("FRAUD_ACCEPTANCE_LOAD_REQUESTS", "1000"))  # PLACEHOLDER §14
 LOAD_CONCURRENCY = int(os.environ.get("FRAUD_ACCEPTANCE_LOAD_CONCURRENCY", "4"))  # PLACEHOLDER §14
-UNAVAILABLE_MAX_SECONDS = float(os.environ.get("FRAUD_ACCEPTANCE_UNAVAILABLE_MAX_SECONDS", "3"))
+# Bound on a degraded-mode answer (200 from the DB fallback, or 503): the API's scoring deadline
+# is FRAUD_SCORE_DEADLINE_MS = 500 ms; the rest is HTTP and container overhead.
+UNAVAILABLE_MAX_SECONDS = float(os.environ.get("FRAUD_ACCEPTANCE_UNAVAILABLE_MAX_SECONDS", "1"))
 
 
 def _codes(body: dict[str, Any]) -> set[str]:
@@ -333,7 +335,8 @@ def _timed(stack: Stack, body: dict[str, Any]) -> tuple[int, float, dict[str, An
 
 
 def test_ac11_fast_store_down_falls_back_to_db_then_503(stack: Stack) -> None:
-    """#11: Redis hung or down -> DB fallback (200); Redis AND Postgres down -> fast 503."""
+    """#11: Redis hung or down -> DB fallback (200); Postgres hung (accepts connections, never
+    answers) or Redis AND Postgres down -> 503 within the timeout; recovery afterwards."""
     sender = new_id("acc-outage")
     stack.history(sender, 2, start_minutes_ago=30, step_minutes=10)
     try:
@@ -343,6 +346,20 @@ def test_ac11_fast_store_down_falls_back_to_db_then_503(stack: Stack) -> None:
         ready = stack.client.get("/health/ready")
         assert ready.status_code == 200 and ready.json()["checks"]["redis"] == "degraded"
         compose("unpause", "redis", check=True)
+
+        compose("pause", "postgres", check=True)  # a hung database: open sockets, no answers
+        for _ in range(2):
+            status, secs, body = _timed(stack, stack.payload(sender))
+            print(f"postgres hung: {status} in {secs:.3f}s")
+            assert status == 503, body
+            assert body["error"]["code"] == "scoring_unavailable"
+            assert secs < UNAVAILABLE_MAX_SECONDS, secs
+        t0 = time.monotonic()
+        ready = stack.client.get("/health/ready")
+        assert ready.status_code == 503 and time.monotonic() - t0 < UNAVAILABLE_MAX_SECONDS + 1
+        compose("unpause", "postgres", check=True)
+        stack.wait_ready()
+        assert stack.score(stack.payload(sender)).status_code == 200  # recovered, no restart
 
         compose("stop", "redis", check=True)
         status, secs, _ = _timed(stack, stack.payload(sender))
@@ -358,6 +375,7 @@ def test_ac11_fast_store_down_falls_back_to_db_then_503(stack: Stack) -> None:
             assert secs < UNAVAILABLE_MAX_SECONDS
     finally:
         compose("unpause", "redis")
+        compose("unpause", "postgres")
         compose("start", "postgres", "redis", check=True)
         stack.wait_ready()
     # recovered: scoring works again (the reconcile job re-applies the missed profile updates)

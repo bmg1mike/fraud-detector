@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import redis
 from fastapi import Request
@@ -32,6 +33,30 @@ class Services:
     clock: Callable[[], float] = time.time  # epoch seconds; auth cache and rate-limit windows
 
 
+def api_connect_args(settings: Settings) -> dict[str, Any]:
+    """libpq parameters of the API engine (spec §13 #11: a hung database must not hang requests).
+
+    Client side: a bounded connect, TCP keepalives and ``tcp_user_timeout`` drop a dead peer.
+    Server side: per-session ``statement_timeout`` / ``lock_timeout`` /
+    ``idle_in_transaction_session_timeout`` end slow statements and abandoned transactions (the
+    DB fallback still narrows ``statement_timeout`` per transaction with ``SET LOCAL``). A
+    database that accepts and acknowledges but never answers is bounded by the request deadline
+    in the routes, not here. The admin CLI engine does NOT use these (long-running jobs)."""
+    options = (
+        f"-c statement_timeout={int(settings.db_statement_timeout_ms)} "
+        "-c lock_timeout=1000 -c idle_in_transaction_session_timeout=10000"
+    )
+    return {
+        "connect_timeout": settings.db_connect_timeout_seconds,
+        "keepalives": 1,
+        "keepalives_idle": 5,
+        "keepalives_interval": 2,
+        "keepalives_count": 3,
+        "tcp_user_timeout": settings.db_tcp_user_timeout_ms,
+        "options": options,
+    }
+
+
 def build_services(
     settings: Settings,
     *,
@@ -53,6 +78,7 @@ def build_services(
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
             pool_timeout=settings.db_pool_timeout_seconds,
+            connect_args=api_connect_args(settings),
         )
         owned.append(engine.dispose)
     if redis_client is None:
