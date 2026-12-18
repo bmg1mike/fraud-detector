@@ -45,6 +45,12 @@ def booster_logit_offset(booster: lgb.Booster) -> float:
     return float(getattr(booster, "prob_logit_offset", 0.0))
 
 
+def probability_to_score(p: np.ndarray) -> np.ndarray:
+    """Shared by training and serving: integer 0-100 score = clip(rint(p * 100))."""
+    out: np.ndarray = np.clip(np.rint(np.asarray(p) * 100.0), 0, 100).astype(int)
+    return out
+
+
 def predict_scores(
     booster: lgb.Booster, X: pd.DataFrame, logit_offset: float | None = None
 ) -> np.ndarray:
@@ -52,8 +58,7 @@ def predict_scores(
     features. ``logit_offset`` defaults to the offset recorded on the booster by training."""
     off = booster_logit_offset(booster) if logit_offset is None else logit_offset
     p = corrected_probability(np.asarray(booster.predict(X[booster.feature_name()])), off)
-    scores: np.ndarray = np.clip(np.rint(p * 100.0), 0, 100).astype(int)
-    return scores
+    return probability_to_score(p)
 
 
 def recall_at_fpr(y: np.ndarray, s: np.ndarray, fpr_point: float) -> float:
