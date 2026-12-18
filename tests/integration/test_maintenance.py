@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 from sqlalchemy import Connection, text
 from typer.testing import CliRunner
 
@@ -10,8 +11,9 @@ from fraud.cli import app
 from fraud.config import Settings
 from fraud.db import repo
 from fraud.domain import Label, Outcome, payload_hash
+from fraud.profiles import maintenance
 from fraud.profiles.maintenance import rebuild_profiles, reconcile_unapplied
-from fraud.profiles.store import RedisProfileStore
+from fraud.profiles.store import ProfileUnavailable, RedisProfileStore
 
 T0 = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
 
@@ -74,8 +76,8 @@ def test_reconcile_applies_exactly_once(
     assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
     conn.commit()
     st = RedisProfileStore(redis_client, settings)
-    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0) == 1
-    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0) == 0
+    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0).applied == 1
+    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0).applied == 0
     p = st.get("S1")
     assert p is not None and p.n_prior == 1
 
@@ -88,7 +90,7 @@ def test_reconcile_when_redis_already_applied_but_mark_missing(
     conn.commit()
     st = RedisProfileStore(redis_client, settings)
     st.update("S1", lambda p: p.apply_attempt(t, False, settings))
-    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0) == 1
+    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0).applied == 1
     p = st.get("S1")
     assert p is not None and p.n_prior == 1
 
@@ -100,7 +102,7 @@ def test_reconcile_skips_recent(
     assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
     conn.commit()
     st = RedisProfileStore(redis_client, settings)
-    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=3600) == 0
+    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=3600).applied == 0
 
 
 def test_cli_help() -> None:
@@ -108,3 +110,89 @@ def test_cli_help() -> None:
     for args in (["profiles", "rebuild", "--help"], ["profiles", "reconcile", "--help"]):
         res = r.invoke(app, args)
         assert res.exit_code == 0, res.output
+
+
+def test_reconcile_after_eviction_equals_rebuild(
+    redis_client: Any, settings: Settings, pg_engine: Any, conn: Connection, make_txn: Any
+) -> None:
+    for tid, h in (("a", 0), ("b", 10), ("c", 20)):
+        t = make_txn(transaction_id=tid, sender_account_id="S1", timestamp=T0 + timedelta(hours=h))
+        assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    repo.insert_label(conn, "c", Label.FRAUD, "ops", T0 + timedelta(hours=21), None)
+    # a and c already applied; b (older, unapplied) is reconciled after the key was evicted
+    conn.execute(text("UPDATE transactions SET profile_applied=true WHERE transaction_id<>'b'"))
+    conn.commit()
+    st = RedisProfileStore(redis_client, settings)
+    assert reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0).applied == 1
+    got = st.get("S1")
+    assert got is not None
+    rebuild_profiles(pg_engine, st, settings, T0 + timedelta(days=30))
+    want = st.get("S1")
+    assert want is not None and got.to_json() == want.to_json()
+
+
+def test_rebuild_catches_up_txn_received_during_rebuild(
+    redis_client: Any,
+    settings: Settings,
+    pg_engine: Any,
+    conn: Connection,
+    make_txn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t0 = make_txn(transaction_id="a", sender_account_id="S1", timestamp=T0)
+    assert repo.insert_unscored(conn, t0, payload_hash(t0), "c", None)
+    conn.commit()
+    st = RedisProfileStore(redis_client, settings)
+    real = RedisProfileStore.put_many
+
+    def hooked(self: RedisProfileStore, profiles: Any) -> None:
+        late = make_txn(
+            transaction_id="late", sender_account_id="S1", timestamp=T0 + timedelta(hours=1)
+        )
+        with pg_engine.begin() as c:
+            assert repo.insert_unscored(c, late, payload_hash(late), "c", None)
+        real(self, profiles)  # replay snapshot predates `late`
+
+    monkeypatch.setattr(RedisProfileStore, "put_many", hooked)
+    rebuild_profiles(pg_engine, st, settings, T0 + timedelta(days=30))
+    p = st.get("S1")
+    assert p is not None and p.n_prior == 2
+    assert (
+        conn.execute(
+            text("SELECT count(*) FROM transactions WHERE NOT profile_applied")
+        ).scalar_one()
+        == 0
+    )
+    conn.rollback()
+
+
+def test_reconcile_failure_does_not_starve_rest(
+    redis_client: Any,
+    settings: Settings,
+    pg_engine: Any,
+    conn: Connection,
+    make_txn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for tid in ("u1", "u2", "u3"):
+        t = make_txn(transaction_id=tid, sender_account_id="S1", timestamp=T0 + timedelta(hours=1))
+        assert repo.insert_unscored(conn, t, payload_hash(t), "c", None)
+    conn.commit()
+    real = maintenance._apply
+
+    def flaky(engine: Any, store: Any, cfg: Any, txn: Any, blocked: bool) -> None:
+        if txn.transaction_id == "u1":
+            raise ProfileUnavailable("boom")
+        real(engine, store, cfg, txn, blocked)
+
+    monkeypatch.setattr(maintenance, "_apply", flaky)
+    st = RedisProfileStore(redis_client, settings)
+    rep = reconcile_unapplied(pg_engine, st, settings, older_than_seconds=0)
+    assert (rep.applied, rep.failed) == (2, 1)
+    left = list(
+        conn.execute(
+            text("SELECT transaction_id FROM transactions WHERE NOT profile_applied")
+        ).scalars()
+    )
+    conn.rollback()
+    assert left == ["u1"]

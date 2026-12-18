@@ -55,9 +55,12 @@ def profile_key(sender: str) -> str:
 
 
 class RedisProfileStore:
-    def __init__(self, client: redis.Redis, settings: Settings) -> None:
+    def __init__(
+        self, client: redis.Redis, settings: Settings, engine: Engine | None = None
+    ) -> None:
         self._r = client
         self._settings = settings
+        self._engine = engine  # when set, a missing key in update() is loaded from the DB
 
     def is_ready(self) -> bool:
         try:
@@ -107,9 +110,17 @@ class RedisProfileStore:
         mutate: Callable[[SenderProfile], None],
         loader: Callable[[], SenderProfile] | None = None,
     ) -> SenderProfile:
-        """Compare-and-set (WATCH/MULTI), up to 5 attempts. ``mutate`` must be idempotent per
+        """Compare-and-set (WATCH/MULTI), up to CAS_RETRIES attempts. ``mutate`` must be
+        idempotent per
         transaction_id (``apply_attempt`` is), so re-applying after a lost race is safe. A missing
-        key starts from ``loader()`` if given, else an empty profile."""
+        key starts from ``loader()`` if given, else (store bound to an engine) a full-history DB
+        replay, else an empty profile. Raises ProfileUnavailable when attempts are exhausted."""
+        if loader is None and self._engine is not None:
+            engine, cfg = self._engine, self._settings
+
+            def loader() -> SenderProfile:
+                return replay_sender_from_db(engine, sender, cfg, until=None)
+
         key = profile_key(sender)
         try:
             with self._r.pipeline() as pipe:
@@ -120,7 +131,10 @@ class RedisProfileStore:
                         if raw is not None:
                             profile = SenderProfile.from_json(_text(raw))
                         elif loader is not None:
-                            profile = loader()
+                            try:
+                                profile = loader()
+                            except Exception as e:
+                                raise ProfileUnavailable(f"profile load failed: {e}") from e
                         else:
                             profile = SenderProfile.empty(sender)
                         mutate(profile)
@@ -130,6 +144,8 @@ class RedisProfileStore:
                         return profile
                     except redis.WatchError:
                         pipe.reset()
+                        if attempt == CAS_RETRIES - 1:
+                            break
                         time.sleep(random.uniform(0, 0.002 * 2 ** min(attempt, 4)))  # noqa: S311
         except redis.RedisError as e:
             raise ProfileUnavailable(str(e)) from e
@@ -172,21 +188,23 @@ def load_profile(
     write back if non-empty). Redis not ready/unreachable falls back to the DB. Any failure
     raises ProfileUnavailable."""
     cfg = settings if settings is not None else store._settings
+    cache_miss = False
     try:
         if store.is_ready():
             cached = store.get(sender)
             if cached is not None:
                 return cached
-            profile = _from_db(engine, sender, cfg, as_of)
-            if profile.n_prior > 0 or profile.confirmed_fraud_at is not None:
-                try:
-                    store.put_if_absent(profile)
-                except ProfileUnavailable:
-                    log.warning("profile write-back failed", extra={"sender": sender})
-            return profile
+            cache_miss = True
     except ProfileUnavailable:
         log.warning("redis unavailable; using db fallback", extra={"sender": sender})
-    return _from_db(engine, sender, cfg, as_of)
+    # DB path runs once, outside the Redis handler: its errors/timeouts must propagate.
+    profile = _from_db(engine, sender, cfg, as_of)
+    if cache_miss and (profile.n_prior > 0 or profile.confirmed_fraud_at is not None):
+        try:
+            store.put_if_absent(profile)
+        except ProfileUnavailable:
+            log.warning("profile write-back failed", extra={"sender": sender})
+    return profile
 
 
 def _from_db(engine: Engine, sender: str, settings: Settings, as_of: datetime) -> SenderProfile:
