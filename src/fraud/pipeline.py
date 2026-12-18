@@ -178,7 +178,14 @@ class ScoringService:
             kind=AUDIT_KIND,
             entity_id=txn.transaction_id,
             payload=scoring_audit_payload(
-                txn, fv, rule_eval, result, cfg, out.contributions, caller_id
+                txn,
+                fv,
+                rule_eval,
+                result,
+                cfg,
+                out.contributions,
+                caller_id,
+                max_model_reasons=self._settings.max_model_reasons,
             ),
         )
         # 10. persist transaction + result + audit in ONE DB transaction, unless the caller has

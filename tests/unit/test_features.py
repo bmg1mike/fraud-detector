@@ -291,3 +291,16 @@ def test_warmup_masks_spend_context(settings, make_txn):
     fv = compute_features(make_txn(timestamp=T), p, settings)
     assert fv.in_warmup
     assert fv.context["avg_30d"] == "n/a" and fv.context["ratio_30d"] == "n/a"
+
+
+def test_z_score_is_never_negative_zero() -> None:
+    """A tiny negative z rounds to -0.0, which Postgres JSONB stores as 0.0: the audit hash of
+    the recorded features would no longer verify (final review I3)."""
+    from fraud.features.definitions import _spend
+
+    class Stats:
+        def spend_stats(self, *_: object) -> tuple[int, float, float]:
+            return 5, 100.0000001, 1000.0  # z = -1e-10 before rounding
+
+    _, _, z = _spend(Stats(), T, 30, None, 100.0)  # type: ignore[arg-type]
+    assert z == 0.0 and math.copysign(1.0, z) == 1.0

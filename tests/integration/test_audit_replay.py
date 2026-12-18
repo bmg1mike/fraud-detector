@@ -144,3 +144,63 @@ def test_profiles_show(env: Env, cli: Any) -> None:
     missing = cli("profiles", "show", "nobody")
     assert missing.exit_code == 1
     assert "no profile" in missing.output
+
+
+def test_negative_zero_survives_the_database_and_replay(env: Env, cli: Any) -> None:
+    """A recorded -0.0 comes back from JSONB as 0.0; the content hash must still verify (I3)."""
+    from fraud.audit import AuditRecord, content_hash
+    from fraud.db import repo
+
+    tid = _score_history(env, "NZ", 1)[0]
+    with env.admin.connect() as c:
+        payload = c.execute(
+            text("SELECT payload FROM audit_log WHERE kind = 'scoring' AND entity_id = :t"),
+            {"t": tid},
+        ).scalar_one()
+    values = payload["fv"]["values"]
+    assert values["prior_confirmed_fraud"] == 0.0 and values["cnt_10m"] == 0.0
+    values["prior_confirmed_fraud"] = -0.0  # the same zero, as a computation can produce it
+    values["cnt_10m"] = -0.0
+    with env.engine.begin() as c:  # the service role appends (audit_log is append-only)
+        repo.insert_audit(c, AuditRecord("scoring", tid, payload))
+    with env.admin.connect() as c:
+        stored, digest = c.execute(
+            text(
+                "SELECT payload, content_hash FROM audit_log WHERE kind = 'scoring' "
+                "AND entity_id = :t ORDER BY id DESC LIMIT 1"
+            ),
+            {"t": tid},
+        ).one()
+    assert content_hash(stored) == digest
+    res = cli("audit", "replay", tid, "--no-rescore", "--no-training")
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["checks"]["content_hash"] is True
+
+
+def test_audit_replay_uses_the_recorded_max_model_reasons(env: Env, cli: Any) -> None:
+    """Reasons are rebuilt with the limit in force when the decision was made (I3), not the
+    replaying process's setting; old records without it fall back to the current setting."""
+    from fraud.audit_replay import replay_decision
+
+    tid = _score_history(env, "MR", 1)[-1]
+    with env.admin.connect() as c:
+        payload = c.execute(
+            text("SELECT payload FROM audit_log WHERE kind = 'scoring' AND entity_id = :t"),
+            {"t": tid},
+        ).scalar_one()
+    assert payload["max_model_reasons"] == env.settings.max_model_reasons
+    other = env.settings.model_copy(update={"max_model_reasons": 0})
+    rep = replay_decision(env.admin, other, tid, rescore=False, training=False)
+    assert rep is not None and rep.checks["reasons"] is True
+    # a record written before the limit was recorded: the current setting is used
+    with env.admin.begin() as c:
+        c.execute(
+            text(
+                "UPDATE audit_log SET payload = payload - 'max_model_reasons' "
+                "WHERE kind = 'scoring' AND entity_id = :t"
+            ),
+            {"t": tid},
+        )
+    rep = replay_decision(env.admin, env.settings, tid, rescore=False, training=False)
+    assert rep is not None and rep.checks["reasons"] is True
+    assert rep.checks["content_hash"] is False  # the edit above is visible, as it should be

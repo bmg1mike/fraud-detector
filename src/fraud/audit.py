@@ -32,10 +32,27 @@ def _default(o: Any) -> Any:
     raise TypeError(f"not JSON serialisable: {type(o).__name__}")
 
 
+def _no_negative_zero(o: Any) -> Any:
+    """A copy with every float zero as +0.0 (Postgres JSONB has no negative zero: a stored -0.0
+    is read back as 0.0, which must hash the same)."""
+    if isinstance(o, float):
+        return 0.0 if o == 0 else o
+    if isinstance(o, dict):
+        return {k: _no_negative_zero(v) for k, v in o.items()}
+    if isinstance(o, list | tuple):
+        return [_no_negative_zero(v) for v in o]
+    return o
+
+
 def canonical_json(payload: dict[str, Any]) -> str:
-    """Canonical JSON text (sorted keys, compact). Raises ValueError on NaN/Infinity."""
+    """Canonical JSON text (sorted keys, compact, no negative zero). Raises ValueError on
+    NaN/Infinity."""
     return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), default=_default, allow_nan=False
+        _no_negative_zero(payload),
+        sort_keys=True,
+        separators=(",", ":"),
+        default=_default,
+        allow_nan=False,
     )
 
 
@@ -71,8 +88,10 @@ def scoring_audit_payload(
     runtime_config: RuntimeConfig,
     contributions: dict[str, float] | None = None,
     caller_id: str | None = None,
+    max_model_reasons: int | None = None,
 ) -> dict[str, Any]:
-    """Everything needed to reconstruct why a transaction got its decision."""
+    """Everything needed to reconstruct why a transaction got its decision (``max_model_reasons``
+    is the reason limit in force, so a replay rebuilds the same reasons)."""
     return {
         "request": {
             "transaction_id": txn.transaction_id,
@@ -107,4 +126,5 @@ def scoring_audit_payload(
         "shadow_score": result.shadow_score,
         "contributions": None if contributions is None else dict(contributions),
         "caller_id": caller_id,
+        "max_model_reasons": max_model_reasons,
     }

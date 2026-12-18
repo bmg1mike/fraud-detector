@@ -5,8 +5,8 @@ From the audit record ALONE (no model reload):
 - ``content_hash``: the stored row hash matches the stored payload;
 - ``decision``: ``decide()`` on the recorded score, thresholds, model_can_block and fired rules
   gives the recorded decision and decision_source;
-- ``reasons``: ``build_reasons()`` on the recorded contributions and feature context gives the
-  recorded reasons;
+- ``reasons``: ``build_reasons()`` on the recorded contributions and feature context, with the
+  recorded ``max_model_reasons``, gives the recorded reasons;
 - ``stored_result``: the stored scoring result (what ``GET /v1/transactions/{id}`` returns) is the
   audited one.
 Then, unless skipped:
@@ -111,9 +111,11 @@ def replay_decision(
         bool(a["model_can_block"]),
         fired,
     )
-    reasons = _reasons_json(
-        build_reasons(decision, contributions, fv, fired, settings.max_model_reasons)
-    )
+    # the limit recorded with the decision; records written before it was recorded use the
+    # current setting
+    recorded_limit = a.get("max_model_reasons")
+    limit = settings.max_model_reasons if recorded_limit is None else int(recorded_limit)
+    reasons = _reasons_json(build_reasons(decision, contributions, fv, fired, limit))
     checks["decision"] = (decision.value, source.value) == (a["decision"], a["decision_source"])
     checks["reasons"] = reasons == a["reasons"]
 

@@ -75,3 +75,42 @@ def test_content_hash_rejects_non_finite() -> None:
     for bad in (float("nan"), float("inf")):
         with pytest.raises(ValueError):
             content_hash({"x": bad})
+
+
+def test_negative_zero_is_canonicalised() -> None:
+    """Postgres JSONB has no negative zero (it reads -0.0 back as 0.0): the canonical text, and so
+    the content hash, must not depend on the sign of a zero (final review I3)."""
+    import math
+
+    from fraud.audit import canonical_json
+
+    neg = {"a": -0.0, "b": [-0.0, {"c": -0.0}], "d": 1.5, "e": 0, "f": None, "g": False}
+    pos = {"a": 0.0, "b": [0.0, {"c": 0.0}], "d": 1.5, "e": 0, "f": None, "g": False}
+    assert canonical_json(neg) == canonical_json(pos)
+    assert "-0" not in canonical_json(neg)
+    assert content_hash(neg) == content_hash(pos)
+    assert math.copysign(1.0, neg["a"]) == -1.0  # the caller's payload is not modified
+    assert '"e":0,' in canonical_json(neg) and '"g":false' in canonical_json(neg)
+
+
+def test_scoring_audit_payload_records_max_model_reasons(make_txn: object) -> None:
+    txn = make_txn()  # type: ignore[operator]
+    fv = FeatureVector(values={"amount": 100.0}, context={}, in_warmup=False)
+    res = ScoreResult(
+        transaction_id="t1",
+        score=10,
+        decision=Decision.ALLOW,
+        decision_source=DecisionSource.MODEL,
+        reasons=(),
+        model_version="m1",
+        rules_version="rv1",
+        scored_at=datetime(2026, 1, 1, tzinfo=UTC),
+        shadow_model_version=None,
+        shadow_score=None,
+        latency_ms=1.0,
+    )
+    rc = RuntimeConfig(1, 60, 90, False, "m1", None, (), "rv1")
+    p = scoring_audit_payload(
+        txn, fv, RuleEvaluation((), ()), res, rc, {"amount": 0.1}, "c1", max_model_reasons=2
+    )
+    assert p["max_model_reasons"] == 2

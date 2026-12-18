@@ -224,7 +224,9 @@ def _spend(
         z = 0.0 if amount == mean else (Z_CLIP if amount > mean else -Z_CLIP)
     else:
         z = max(-Z_CLIP, min(Z_CLIP, (amount - mean) / std))
-    return mean, ratio, round(z, 6)
+    # + 0.0 turns -0.0 into 0.0: JSONB has no negative zero, so a recorded -0.0 would come back
+    # as 0.0 and its audit content hash would no longer verify
+    return mean, ratio, round(z, 6) + 0.0
 
 
 def _rarity(hist: list[int], idx: int) -> float | None:
