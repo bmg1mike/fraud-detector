@@ -25,6 +25,12 @@ def _check_amount(v: str) -> str:
     return v
 
 
+def _check_txn_id(v: str) -> str:
+    if "/" in v or v == "score":
+        raise ValueError("must not contain '/' or equal 'score' (it must be addressable by URL)")
+    return v
+
+
 _Id = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=_NO_CONTROL)]
 
 
@@ -34,7 +40,7 @@ class ScoreRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    transaction_id: _Id
+    transaction_id: Annotated[_Id, AfterValidator(_check_txn_id)]
     sender_account_id: _Id
     receiver_account_id: _Id
     amount: Annotated[str, AfterValidator(_check_amount)]

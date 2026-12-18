@@ -193,19 +193,108 @@ def test_outcome_before_profile_applied_then_reconcile_removes_once(env: Env) ->
     assert _spend_count(env) == 0
 
 
-def test_outcome_race_attempt_applied_but_not_yet_marked(env: Env) -> None:
-    """Redis applied, `profile_applied` mark still missing when the outcome arrives."""
-    _score(env, "t1")
+class _HookStore(RedisProfileStore):
+    """Runs ``hook`` right AFTER the Redis write of an update (before the caller's DB mark)."""
+
+    hook: Any = None
+
+    def update(self, *a: Any, **k: Any) -> Any:
+        out = super().update(*a, **k)
+        if self.hook is not None:
+            h, self.hook = self.hook, None
+            h()
+        return out
+
+
+def test_outcome_between_redis_write_and_applied_mark_is_swept(env: Env) -> None:
+    """Deterministic race: the outcome lands after scoring's Redis write but BEFORE its
+    `profile_applied` mark. record_outcome skips (not applied); the sweep removes exactly once."""
+    hs = _HookStore(env.store._r, env.settings, engine=env.engine)
+    hs.hook = lambda: record_outcome(
+        env.engine, env.store, "t1", Outcome.DECLINED, T0 + timedelta(minutes=1)
+    )
+    env.clock[0] = T0 + timedelta(seconds=1)
+    env.service(store=hs).score(_txn("t1"), "c")
     _score(env, "t2", ts=T0 + timedelta(minutes=10))
-    with env.admin.begin() as c:
-        c.execute(text("UPDATE transactions SET profile_applied = false WHERE transaction_id='t1'"))
-    record_outcome(env.engine, env.store, "t1", Outcome.DECLINED, T0 + timedelta(minutes=11))
-    assert _spend_count(env) == 2 and not _flag(env.admin, "t1")  # skipped: not marked applied
-    reconcile_unapplied(env.engine, env.store, env.settings, 0)
-    assert _spend_count(env) == 1 and _flag(env.admin, "t1")  # removed exactly once
-    reconcile_unapplied(env.engine, env.store, env.settings, 0)
+    assert _applied(env.admin, "t1") and not _flag(env.admin, "t1")
+    assert _spend_count(env) == 2  # t1's spend is still counted
+    rep = reconcile_unapplied(env.engine, env.store, env.settings, 0)
+    assert rep.removals == 1 and _spend_count(env) == 1 and _flag(env.admin, "t1")
+    rep = reconcile_unapplied(env.engine, env.store, env.settings, 0)
+    assert rep.removals == 0 and _spend_count(env) == 1
     record_outcome(env.engine, env.store, "t1", Outcome.DECLINED, T0)
     assert _spend_count(env) == 1
+
+
+def test_outcome_redis_failure_fixed_by_reconcile(env: Env) -> None:
+    _score(env, "t1")
+    record_outcome(env.engine, _down(env), "t1", Outcome.DECLINED, T0)
+    assert _spend_count(env) == 1 and not _flag(env.admin, "t1")
+    rep = reconcile_unapplied(env.engine, env.store, env.settings, 0)
+    assert rep.removals == 1 and _spend_count(env) == 0 and _flag(env.admin, "t1")
+    assert reconcile_unapplied(env.engine, env.store, env.settings, 0).removals == 0
+    assert _spend_count(env) == 0
+
+
+def test_label_redis_failure_fixed_by_reconcile(env: Env) -> None:
+    _score(env, "t1")
+    at = env.clock[0]
+    record_label(env.engine, _down(env), "t1", Label.FRAUD, "a", at, None)
+    p = env.store.get("S1")
+    assert p is not None and p.confirmed_fraud_at is None
+    wide = env.settings.model_copy(update={"reconcile_label_window_hours": 24 * 365 * 10})
+    rep = reconcile_unapplied(env.engine, env.store, wide, 0)
+    assert rep.labels == 1
+    p = env.store.get("S1")
+    assert p is not None and p.confirmed_fraud_at == at
+    assert reconcile_unapplied(env.engine, env.store, wide, 0).labels == 0
+
+
+def test_repeat_outcome_on_cache_miss_removes_once(env: Env, redis_client: Any) -> None:
+    """Key lost after a committed outcome whose removal failed: the rebuilt profile must not
+    already reflect the outcome, so the explicit removal counts exactly once."""
+    _score(env, "t1")
+    _score(env, "t2", ts=T0 + timedelta(minutes=10))
+    record_outcome(env.engine, _down(env), "t1", Outcome.DECLINED, T0)
+    redis_client.delete(profile_key("S1"))
+    record_outcome(env.engine, env.store, "t1", Outcome.DECLINED, T0)
+    assert _spend_count(env) == 1 and _flag(env.admin, "t1")
+    record_outcome(env.engine, env.store, "t1", Outcome.DECLINED, T0)
+    assert _spend_count(env) == 1
+
+
+def test_backdated_reports_replay_equals_live(env: Env) -> None:
+    from fraud.profiles.maintenance import rebuild_profiles
+
+    _score(env, "t1")
+    record_outcome(env.engine, env.store, "t1", Outcome.DECLINED, T0 - timedelta(hours=1))
+    record_label(env.engine, env.store, "t1", Label.FRAUD, "a", T0 - timedelta(hours=2), None)
+    _score(env, "t2", ts=T0 + timedelta(hours=1))
+    live = env.store.get("S1")
+    assert live is not None and live.confirmed_fraud_at == T0  # clamped to the payment time
+    rebuild_profiles(env.admin, env.store, env.settings, T0 + timedelta(days=3))
+    rebuilt = env.store.get("S1")
+    assert rebuilt is not None and rebuilt.to_json() == live.to_json()
+    assert _flag(env.admin, "t1")
+
+
+def test_training_label_never_precedes_its_payment(env: Env) -> None:
+    from fraud.features.definitions import FEATURE_ORDER
+    from fraud.training.build import frame_from_bank
+
+    _score(env, "t1")
+    record_label(env.engine, env.store, "t1", Label.FRAUD, "a", T0 - timedelta(hours=2), None)
+    _score(env, "t2", ts=T0 + timedelta(hours=1))
+    s = env.settings.model_copy(update={"label_maturity_days": 0})
+    frame = frame_from_bank(env.admin, s, T0 + timedelta(days=3))
+    col = (
+        FEATURE_ORDER.index("prior_confirmed_fraud")
+        if isinstance(FEATURE_ORDER, (list, tuple))
+        else list(frame.X.columns).index("prior_confirmed_fraud")
+    )
+    rows = dict(zip(frame.transaction_ids, frame.X.to_numpy(), strict=True))
+    assert rows["t1"][col] == 0.0  # the labelled payment itself
+    assert rows["t2"][col] == 1.0
 
 
 def test_reconcile_with_missing_key_matches_live(env: Env, redis_client: Any) -> None:

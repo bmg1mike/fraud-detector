@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -79,6 +79,25 @@ def test_outcome_validation_400(client: TestClient) -> None:
     post(client, body())
     r = client.post("/v1/transactions/api-1/outcome", json={**oc(), "outcome": "x"})
     assert r.status_code == 400
+
+
+def test_future_dated_reports_400(client: TestClient) -> None:
+    post(client, body())
+    far = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    r = client.post("/v1/transactions/api-1/feedback", json=fb(reported_at=far))
+    assert r.status_code == 400
+    assert r.json()["error"]["details"][0]["field"] == "reported_at"
+    r = client.post("/v1/transactions/api-1/outcome", json={**oc(), "occurred_at": far})
+    assert r.status_code == 400
+    assert r.json()["error"]["details"][0]["field"] == "occurred_at"
+    assert client.get("/v1/transactions/api-1").json()["outcome"] is None
+
+
+@pytest.mark.parametrize("tid", ["a/b", "score", "/x"])
+def test_unaddressable_ids_rejected_at_scoring(client: TestClient, tid: str) -> None:
+    r = post(client, body(transaction_id=tid))
+    assert r.status_code == 400
+    assert r.json()["error"]["details"][0]["field"] == "transaction_id"
 
 
 def test_get_returns_full_record(client: TestClient) -> None:

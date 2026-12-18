@@ -107,7 +107,10 @@ def profiles_reconcile(
     """Apply transactions whose profile update was never recorded."""
     settings, store, engine = _deps()
     report = reconcile_unapplied(engine, store, settings, older_than_seconds)
-    typer.echo(f"applied={report.applied} failed={report.failed}")
+    typer.echo(
+        f"applied={report.applied} failed={report.failed} "
+        f"removals={report.removals} labels={report.labels}"
+    )
     if report.failed > 0:
         raise typer.Exit(1)
 

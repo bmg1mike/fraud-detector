@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection, and_, false, insert, select, text, true, update
+from sqlalchemy import Connection, and_, false, func, insert, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from fraud.audit import AuditRecord, canonical_json
@@ -325,7 +325,7 @@ def mark_spend_removed_after_replay(conn: Connection, until: datetime) -> int:
             transactions.c.blocked == false(),
             transactions.c.profile_applied == true(),
             transactions.c.spend_removed == false(),
-            transactions.c.outcome_at < until,
+            func.greatest(transactions.c.outcome_at, transactions.c.timestamp) < until,
         )
         .values(spend_removed=True)
     )
@@ -407,14 +407,14 @@ SELECT * FROM (
   FROM transactions t
   WHERE (CAST(:sender AS text) IS NULL OR t.sender_account_id = :sender)
   UNION ALL
-  SELECT t.outcome_at, 1, t.transaction_id, t.sender_account_id, t.receiver_account_id,
-         t.amount, t.currency, t.timestamp, t.payment_type, t.channel,
+  SELECT GREATEST(t.outcome_at, t.timestamp), 1, t.transaction_id, t.sender_account_id,
+         t.receiver_account_id, t.amount, t.currency, t.timestamp, t.payment_type, t.channel,
          t.sender_account_opened_at, t.blocked, t.outcome, NULL, 0
   FROM transactions t
   WHERE t.outcome IS NOT NULL AND (CAST(:sender AS text) IS NULL OR t.sender_account_id = :sender)
   UNION ALL
-  SELECT l.reported_at, 2, t.transaction_id, t.sender_account_id, t.receiver_account_id,
-         t.amount, t.currency, t.timestamp, t.payment_type, t.channel,
+  SELECT GREATEST(l.reported_at, t.timestamp), 2, t.transaction_id, t.sender_account_id,
+         t.receiver_account_id, t.amount, t.currency, t.timestamp, t.payment_type, t.channel,
          t.sender_account_opened_at, t.blocked, NULL, l.label, l.id
   FROM fraud_labels l
   JOIN transaction_ids i ON i.transaction_id = l.transaction_id
@@ -438,7 +438,9 @@ def iter_events(
     Attempts: one per transaction (`blocked` from the row). Outcomes: one per transaction with an
     outcome (`counted_as_spend = not blocked`). Labels: EVERY label row (not just the latest);
     latest-wins is applied by profile logic. `since` is inclusive, `until` exclusive, applied to
-    each event's own time. Events carry no time zone assumptions: naive datetimes are read as UTC.
+    each event's own time. Outcome and label events are timed at GREATEST(reported time, the
+    payment's own timestamp): a back-dated report never precedes its payment.
+    Events carry no time zone assumptions: naive datetimes are read as UTC.
     """
     params = {"sender": sender_account_id, "since": since, "until": until}
     stmt = text(_EVENTS_SQL).bindparams(**params)
@@ -462,6 +464,39 @@ def iter_events(
                 )
     finally:
         result.close()
+
+
+def list_unremoved_spend(conn: Connection, older_than: datetime) -> list[str]:
+    """Applied, non-blocked declined/abandoned transactions whose spend was never removed (a lost
+    Redis update in ``record_outcome``, or an outcome that raced the profile mark)."""
+    rows = conn.execute(
+        select(transactions.c.transaction_id)
+        .where(
+            transactions.c.outcome.in_(("declined", "abandoned")),
+            transactions.c.blocked == false(),
+            transactions.c.profile_applied == true(),
+            transactions.c.spend_removed == false(),
+            transactions.c.outcome_at < older_than,
+        )
+        .order_by(transactions.c.outcome_at, transactions.c.transaction_id)
+    )
+    return list(rows.scalars())
+
+
+def recent_fraud_labels(conn: Connection, since: datetime) -> list[tuple[str, datetime]]:
+    """(sender, effective label time) for fraud labels reported at or after ``since``."""
+    t, i, f = transactions, transaction_ids, fraud_labels
+    q = (
+        select(t.c.sender_account_id, func.greatest(f.c.reported_at, t.c.timestamp))
+        .select_from(
+            f.join(i, i.c.transaction_id == f.c.transaction_id).join(
+                t, and_(t.c.transaction_id == i.c.transaction_id, t.c.timestamp == i.c.timestamp)
+            )
+        )
+        .where(f.c.label == "fraud", f.c.reported_at >= since)
+        .order_by(f.c.id)
+    )
+    return [(r[0], _utc(r[1])) for r in conn.execute(q)]
 
 
 def list_unapplied(conn: Connection, older_than: datetime) -> list[str]:
@@ -490,9 +525,11 @@ __all__ = [
     "insert_unscored",
     "iter_events",
     "list_unapplied",
+    "list_unremoved_spend",
     "lock_state",
     "mark_profile_applied",
     "mark_spend_removed",
     "mark_spend_removed_after_replay",
+    "recent_fraud_labels",
     "set_outcome",
 ]

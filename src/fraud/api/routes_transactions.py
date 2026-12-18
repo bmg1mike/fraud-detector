@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 from anyio import to_thread
@@ -11,7 +11,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
 
 from fraud.api.deps import Services, authenticate, get_services
 from fraud.api.errors import ApiError
-from fraud.api.schemas import ErrorBody, ReasonOut
+from fraud.api.schemas import ErrorBody, FieldError, ReasonOut
 from fraud.db import repo
 from fraud.domain import Label, Outcome
 from fraud.feedback import TransactionNotFound, record_label, record_outcome
@@ -87,6 +87,7 @@ async def post_feedback(
     services: Annotated[Services, Depends(get_services)],
     caller_id: Annotated[str, Depends(authenticate)],
 ) -> AcceptedResponse:
+    _check_not_future(services, "reported_at", body.reported_at)
     try:
         await to_thread.run_sync(
             record_label,
@@ -117,6 +118,7 @@ async def post_outcome(
     services: Annotated[Services, Depends(get_services)],
     caller_id: Annotated[str, Depends(authenticate)],
 ) -> AcceptedResponse:
+    _check_not_future(services, "occurred_at", body.occurred_at)
     try:
         await to_thread.run_sync(
             record_outcome,
@@ -126,6 +128,7 @@ async def post_outcome(
             Outcome(body.outcome),
             body.occurred_at,
             caller_id,
+            services.settings,
         )
     except TransactionNotFound:
         raise _not_found() from None
@@ -137,6 +140,19 @@ async def score_wrong_method() -> None:
     """``score`` is the scoring route, not a transaction id: keep answering 405 (with ``Allow``)
     instead of letting ``GET /v1/transactions/{id}`` treat it as an unknown transaction."""
     raise ApiError(405, "method_not_allowed", "Method not allowed.", headers={"Allow": "POST"})
+
+
+def _check_not_future(services: Services, field: str, value: datetime) -> None:
+    """Reject event times beyond ``max_clock_skew_seconds`` ahead (earlier times are accepted:
+    an instant decline can legitimately be stamped before the payment's own timestamp)."""
+    limit = datetime.now(UTC) + timedelta(seconds=services.settings.max_clock_skew_seconds)
+    if value > limit:
+        raise ApiError(
+            400,
+            "invalid_request",
+            "Invalid request.",
+            [FieldError(field=field, message="must not be in the future")],
+        )
 
 
 def _load(services: Services, transaction_id: str) -> repo.StoredTransaction | None:

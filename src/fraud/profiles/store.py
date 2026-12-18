@@ -20,7 +20,7 @@ from sqlalchemy import Engine, text
 
 from fraud.config import Settings
 from fraud.db.repo import iter_events
-from fraud.profiles.events import LabelEvent
+from fraud.profiles.events import LabelEvent, OutcomeEvent
 from fraud.profiles.profile import SenderProfile
 from fraud.profiles.replay import replay
 
@@ -62,6 +62,10 @@ class RedisProfileStore:
         self._r = client
         self._settings = settings
         self._engine = engine  # when set, a missing key in update() is loaded from the DB
+
+    @property
+    def settings(self) -> Settings:
+        return self._settings
 
     def ping(self) -> bool:
         """True if Redis answers (health reporting only; never raises)."""
@@ -181,6 +185,7 @@ def replay_sender_from_db(
     until: datetime | None,
     timeout_ms: int | None = None,
     exclude_txn: str | None = None,
+    exclude_outcome_of: str | None = None,
 ) -> SenderProfile:
     """Replay ALL of the sender's history (events before ``until``) from Postgres.
 
@@ -196,6 +201,12 @@ def replay_sender_from_db(
                 e
                 for e in events
                 if isinstance(e, LabelEvent) or e.txn.transaction_id != exclude_txn
+            )
+        if exclude_outcome_of is not None:
+            events = (
+                e
+                for e in events
+                if not (isinstance(e, OutcomeEvent) and e.txn.transaction_id == exclude_outcome_of)
             )
         profiles = replay(events, settings)
     return profiles.get(sender) or SenderProfile.empty(sender)

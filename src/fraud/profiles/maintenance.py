@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 class ReconcileReport:
     applied: int
     failed: int
+    removals: int = 0  # declined/abandoned spends removed by the second sweep
+    labels: int = 0  # fraud marks re-applied by the label sweep
 
 
 def rebuild_profiles(
@@ -97,7 +99,93 @@ def reconcile_unapplied(
         except (ProfileUnavailable, SQLAlchemyError):
             log.exception("reconcile failed for %s", tid)
             failed += 1
-    return ReconcileReport(applied=ok, failed=failed)
+    removals, rem_failed = _sweep_removals(engine, store, settings, cutoff)
+    labels, lab_failed = _sweep_labels(engine, store, settings)
+    return ReconcileReport(
+        applied=ok,
+        failed=failed + rem_failed + lab_failed,
+        removals=removals,
+        labels=labels,
+    )
+
+
+def remove_spend_locked(
+    engine: Engine,
+    store: RedisProfileStore,
+    settings: Settings,
+    conn: Connection,
+    state: repo.TxnState,
+) -> bool:
+    """The spend-removal protocol, shared by ``record_outcome`` and the reconcile sweep. The caller
+    holds the row lock (``repo.lock_state``) and has verified the conditions. Removes the
+    transaction's spend from the sender profile once and sets ``spend_removed``. A missing Redis
+    key is rebuilt from the DB WITHOUT this transaction's own outcome event (it is applied here,
+    explicitly), so a committed outcome is never counted twice. Raises on a store failure (flag
+    stays false)."""
+    txn = state.txn
+    sender = txn.sender_account_id
+
+    def loader() -> SenderProfile:
+        return replay_sender_from_db(
+            engine, sender, settings, until=None, exclude_outcome_of=txn.transaction_id
+        )
+
+    store.update(sender, lambda p: p.remove_spend(txn), loader=loader)
+    repo.mark_spend_removed(conn, txn.transaction_id)
+    return True
+
+
+def _sweep_removals(
+    engine: Engine, store: RedisProfileStore, settings: Settings, cutoff: datetime
+) -> tuple[int, int]:
+    """Second sweep: applied, declined/abandoned, non-blocked rows whose spend was never removed
+    (Redis failure in record_outcome, or an outcome that arrived between the Redis write and the
+    ``profile_applied`` mark). Same lock and flag protocol as ``record_outcome``."""
+    with engine.connect() as conn:
+        ids = repo.list_unremoved_spend(conn, cutoff)
+    done = failed = 0
+    for tid in ids:
+        try:
+            with engine.begin() as conn:
+                st = repo.lock_state(conn, tid)
+                if (
+                    st is None
+                    or st.outcome not in (Outcome.DECLINED, Outcome.ABANDONED)
+                    or st.blocked
+                    or not st.profile_applied
+                    or st.spend_removed
+                ):
+                    continue
+                remove_spend_locked(engine, store, settings, conn, st)
+            done += 1
+        except (ProfileUnavailable, SQLAlchemyError):
+            log.exception("spend removal sweep failed for %s", tid)
+            failed += 1
+    return done, failed
+
+
+def _sweep_labels(engine: Engine, store: RedisProfileStore, settings: Settings) -> tuple[int, int]:
+    """Re-apply recent fraud labels (``mark_confirmed_fraud`` is idempotent), repairing a Redis
+    failure after the label commit. Only senders not already marked at that time are written."""
+    since = datetime.now(UTC) - timedelta(hours=settings.reconcile_label_window_hours)
+    with engine.connect() as conn:
+        labels = repo.recent_fraud_labels(conn, since)
+    done = failed = 0
+    for sender, at in labels:
+        try:
+            cur = store.get(sender)
+            if (
+                cur is not None
+                and cur.confirmed_fraud_at is not None
+                and (cur.confirmed_fraud_at <= at)
+            ):
+                continue
+            store.update(sender, lambda p, at=at: p.mark_confirmed_fraud(at))  # type: ignore[misc]
+            done += 1
+        except ProfileUnavailable:
+            log.exception("label sweep failed")
+            failed += 1
+    return done, failed
 
 
 def _reconcile_one(

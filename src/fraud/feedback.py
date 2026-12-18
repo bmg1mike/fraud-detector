@@ -4,10 +4,16 @@ Both write their row and an audit row in ONE database transaction. The sender-pr
 follows the scoring pattern: commit first, then update Redis; a Redis failure never fails the
 request and is recoverable (see each function).
 
-Known limitations (documented, review M8): a ``confirmed_fraud`` mark is sticky: a later
-``legitimate`` label is stored and audited (latest wins in ``GET``) but does not clear it from
-the profile (a rebuild also yields every fraud label); an outcome change after a spend was
-removed (declined -> completed) does not add the spend back.
+Event times: outcome/label events are timed at max(reported time, the payment's own timestamp)
+in replay, rebuild and training, and live label marks use the same time, so a back-dated report
+cannot precede its payment. Reports later than ``max_clock_skew_seconds`` ahead are rejected
+by the API.
+
+KNOWN GAP (review M8, deferred by ruling: owner decision on outcome reversals/contract): a
+``confirmed_fraud`` mark is sticky. A later ``legitimate`` label is stored and audited (latest
+wins in ``GET``) but does NOT clear the mark from the profile (a rebuild also yields every fraud
+label, so live and rebuilt profiles agree); likewise an outcome change after a spend was removed
+(declined -> completed) does not add the spend back.
 """
 
 from __future__ import annotations
@@ -18,8 +24,10 @@ from datetime import datetime
 from sqlalchemy import Engine
 
 from fraud.audit import AuditRecord
+from fraud.config import Settings
 from fraud.db import repo
 from fraud.domain import Label, Outcome
+from fraud.profiles.maintenance import remove_spend_locked
 from fraud.profiles.store import RedisProfileStore
 
 log = logging.getLogger(__name__)
@@ -73,7 +81,9 @@ def record_label(
             )
     if label is Label.FRAUD:
         try:
-            store.update(sender, lambda p: p.mark_confirmed_fraud(reported_at))
+            # effective time never precedes the payment itself (matches the replay event time)
+            at = max(reported_at, stored.txn.timestamp)
+            store.update(sender, lambda p: p.mark_confirmed_fraud(at))
         except Exception as e:
             log.warning(
                 "profile fraud mark failed; repeat the label or rebuild profiles",
@@ -88,6 +98,7 @@ def record_outcome(
     outcome: Outcome,
     at: datetime,
     caller_id: str | None = None,
+    settings: Settings | None = None,
 ) -> None:
     """Store the outcome and audit a change. Raises TransactionNotFound.
 
@@ -98,6 +109,9 @@ def record_outcome(
     * profile already applied and spend not yet removed: remove it now, set the flag;
     * profile NOT yet applied (scoring's Redis update failed or is pending): do nothing here;
       ``reconcile`` applies the attempt and removes the spend (it sees the outcome, flag false);
+    * the reconcile second sweep removes the spend of any applied row whose flag is still false
+      (failed Redis write here, or an outcome that landed between scoring's Redis write and its
+      ``profile_applied`` mark);
     * flag already set (repeat, or reconcile/rebuild did it): never remove again.
 
     The Redis write happens inside the DB transaction (the lock must cover it) and a Redis failure
@@ -130,13 +144,10 @@ def record_outcome(
             and state.profile_applied
             and not state.spend_removed
         ):
-            txn = state.txn
             try:
-                store.update(txn.sender_account_id, lambda p: p.remove_spend(txn))
+                remove_spend_locked(engine, store, settings or store.settings, conn, state)
             except Exception as e:
                 log.warning(
-                    "profile spend removal failed; repeat the outcome",
+                    "profile spend removal failed; repeat the outcome or run reconcile",
                     extra={"transaction_id": transaction_id, "error": type(e).__name__},
                 )
-            else:
-                repo.mark_spend_removed(conn, transaction_id)

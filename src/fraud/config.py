@@ -34,6 +34,8 @@ class Settings(BaseSettings):
 
     max_future_skew_seconds: int = 300
     max_past_age_hours: int = 24
+    max_clock_skew_seconds: int = 300  # feedback/outcome event times may not be later than this
+    reconcile_label_window_hours: int = 48
 
     receiver_memory: int = 1000
     label_maturity_days: int = 30
