@@ -8,7 +8,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.20.1",
-    "fastapi>=0.168.3",
+    "fastapi>=0.168.4",
     "lightgbm>=4.7.0",
     "numpy>=2.5.5",
     "pandas>=3.1.2",
@@ -21,7 +21,7 @@ dependencies = [
     "redis>=8.2.1",
     "scikit-learn>=1.10.0",
     "sqlalchemy>=2.1.10",
-    "typer>=0.29.4",
+    "typer>=0.29.5",
     "uvicorn[standard]>=0.58.0",
 ]
 
@@ -61,7 +61,7 @@ ignore_missing_imports = true
 [dependency-groups]
 dev = [
     "httpx>=0.29.0",
-    "hypothesis>=6.177.1",
+    "hypothesis>=6.178.0",
     "mypy>=2.5.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
